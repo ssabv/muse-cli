@@ -301,6 +301,115 @@ def test_owner_gets_help(env):
     assert env.tg.sent()[-1]["parse_mode"] == "HTML"
 
 
+def test_management_panel_is_opt_in(env):
+    env.bot.register_commands()
+    assert env.tg.sent("setMyCommands")[-1]["commands"] == [
+        {"command": "menu", "description": "打开 Muse 管理面板"}]
+    env.bot.handle_update(msg("/start"))
+    env.bot.handle_update(msg("/help"))
+    env.bot.handle_update(msg("打开面板"))
+    env.bot.handle_update(msg("解释一下 /menu"))
+    env.bot.muse_up(2)
+    env.bot.check_background(None)
+    env.s.add(None, "message.assistant", "后台消息")
+    env.bot.check_background(None)
+    assert env.s.sent_texts == [(None, "打开面板"), (None, "解释一下 /menu")]
+    assert not env.tg.buttons()
+    env.bot.handle_update(msg("/menu"))
+    home = env.tg.sent()[-1]
+    assert "Muse 管理面板" in home["text"] and "当前聊天：主聊天" in home["text"]
+    assert set(env.tg.buttons()) >= {"💬 聊天管理", "🔐 待审批", "📁 最近文件", "⚙️ 设置", "收起面板"}
+    before = len(env.tg.calls)
+    env.bot.handle_update(msg("继续聊天"))
+    assert env.s.sent_texts[-1] == (None, "继续聊天")
+    assert not any(p.get("reply_markup") for _, p in env.tg.calls[before:])
+
+
+def test_panel_settings_navigation_and_close_edit_one_card(env):
+    env.bot.handle_update(msg("/menu"))
+    press(env, "⚙️ 设置")
+    press(env, "👀 进度转发 · 关")
+    assert env.bot.state["watch"] and "👀 进度转发 · 开" in env.tg.buttons()
+    press(env, "🔐 自动审批 · 开")
+    assert not env.bot.auto_approve
+    press(env, "🏠 主面板")
+    press(env, "📁 最近文件")
+    assert "没有文件" in env.tg.texts()[-1]
+    press(env, "🏠 主面板")
+    press(env, "收起面板")
+    assert not env.tg.messages[1]["reply_markup"]["inline_keyboard"]
+    assert len(env.tg.sent()) == 1
+    assert {edit["message_id"] for edit in env.tg.sent("editMessageText")} == {1}
+
+
+def test_panel_approval_and_chat_switch(env):
+    env.s.approvals = [APPROVAL]
+    env.bot.handle_update(msg("/menu"))
+    press(env, "🔐 待审批")
+    press(env, "Share info with github.com")
+    press(env, "❌ 拒绝")
+    assert env.s.decided == [("a1", "deny")]
+    press(env, "🏠 主面板")
+    press(env, "💬 聊天管理")
+    press(env, "🆕 新建聊天")
+    sid = env.bot.chat_state(OWNER)["session_id"]
+    assert sid
+    env.bot.handle_update(msg("在新聊天中说话"))
+    assert env.s.sent_texts[-1] == (sid, "在新聊天中说话")
+
+
+def test_panel_prompt_only_accepts_an_addressed_reply(env):
+    env.bot.handle_update(msg("/new 旧标题"))
+    env.bot.handle_update(msg("/menu"))
+    press(env, "💬 聊天管理")
+    press(env, "当前聊天设置")
+    press(env, "✏️ 重命名")
+    prompt_id = env.tg.next_id - 1
+    prompt = {"message_id": prompt_id, "text": env.tg.messages[prompt_id]["text"]}
+    env.bot.handle_update(msg("帮我总结一下"))
+    assert env.s.sent_texts[-1][1] == "帮我总结一下"
+    assert env.bot.chat_state(OWNER)["title"] == "旧标题"
+    env.bot.handle_update(msg("新标题", reply_to_message=prompt))
+    assert env.bot.chat_state(OWNER)["title"] == "新标题"
+    assert len(env.s.sent_texts) == 1
+
+
+def test_panel_file_prompt_accepts_an_absolute_path_with_spaces(env):
+    env.s.fs["my notes.txt"] = "文件内容".encode()
+    env.bot.handle_update(msg("/menu"))
+    press(env, "🧰 Muse 工具")
+    press(env, "📂 系统文件")
+    press(env, "查看文件")
+    prompt_id = env.tg.next_id - 1
+    prompt = {"message_id": prompt_id, "text": env.tg.messages[prompt_id]["text"]}
+    env.bot.handle_update(msg("/my notes.txt", reply_to_message=prompt))
+    assert "文件内容" in env.tg.texts()[-1]
+    assert not env.s.sent_texts
+
+
+def test_old_panel_action_cannot_archive_another_chat(env):
+    env.bot.handle_update(msg("/new A"))
+    env.bot.handle_update(msg("/menu"))
+    press(env, "💬 聊天管理")
+    press(env, "当前聊天设置")
+    env.bot.handle_update(msg("/new B"))
+    press(env, "归档")
+    assert env.bot.chat_state(OWNER)["title"] == "B"
+    assert not any(op == "session.archive" for op, _ in env.s.ops)
+
+
+def test_panel_rechecks_owner_on_button_press(env):
+    env.bot.conf["allowed_user_ids"].append(2002)
+    env.bot.handle_update(msg("/menu"))
+    press(env, "⚙️ 设置")
+    press(env, "🔑 更新登录", user=2002)
+    assert env.bot.login_request is None
+    assert "只有机器人所有者" in env.tg.texts()[-1]
+    env.bot.handle_update(msg("/menu", user=2002))
+    press(env, "⚙️ 设置", user=2002)
+    assert "🔑 更新登录" not in env.tg.buttons()
+
+
 def test_owner_only_commands(env):
     env.bot.conf["allowed_user_ids"] = [OWNER, 2002]
     env.bot.handle_update(msg("/raw identity", user=2002))

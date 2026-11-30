@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 from .. import __version__
-from . import backend
+from . import backend, panel
 from ..conn import Muse as _SharedMuse, SharedConn, _safe_to_repeat  # noqa: F401 (re-exported)
 from ..gateway import AuthError, GatewayError, load_cookies
 from .tgapi import (CHUNK, UPLOAD_LIMIT, TelegramAPI, TelegramError, button, doc_name, esc,
@@ -64,60 +64,7 @@ MEDIA_FETCH_WAIT = 120        # bound on waiting for one prefetched media downlo
 CLAIM_CHAIN_MAX = 3           # claim takeovers followed before taking over anyway
 QUEUE_RECHECK = 8            # a new message waits this long for a re-checked turn to end
 
-COMMANDS = [
-    ("help", "查看机器人命令"),
-    ("status", "查看 Muse 状态、身份和虚拟机信息"),
-    ("stop", "停止 Muse 当前任务"),
-    ("chats", "打开其他聊天"),
-    ("main", "切换到主聊天"),
-    ("new", "新建分支聊天 · /new [标题]"),
-    ("history", "查看最近消息 · /history [条数]"),
-    ("unread", "查看未读消息数"),
-    ("approvals", "查看并处理待审批请求"),
-    ("autoapprove", "自动审批（默认开启）· on | off | status · once on | off | status"),
-    ("watch", "转发工具和任务进度 · on | off"),
-    ("files", "下载 Muse 最近生成的文件"),
-    ("fs", "系统文件 · ls tree cat get find stat mkdir mv rm"),
-    ("feed", "查看动态"),
-    ("goals", "查看所有目标"),
-    ("goal", "查看某个目标 · /goal <ID>"),
-    ("ideas", "查看和执行点子"),
-    ("usage", "查看套餐用量和重置时间"),
-    ("rename", "重命名当前分支聊天 · /rename <标题>"),
-    ("pin", "置顶当前分支聊天"),
-    ("unpin", "取消置顶当前分支聊天"),
-    ("archive", "归档当前分支聊天"),
-    ("unarchive", "取消归档当前分支聊天"),
-    ("delete", "删除当前分支聊天（需确认）"),
-    ("profile", "查看或切换配置"),
-    ("wake", "唤醒虚拟机"),
-    ("cancel", "取消本次登录"),
-    ("login", "更新 muse.ai 登录 Cookie（仅所有者）"),
-    ("update", "更新 muse-cli 并重启（仅所有者）"),
-    ("raw", "直接调用网关 · /raw <方法> [JSON]（仅所有者）"),
-]
-
-HELP = """<b>Telegram 上的 Muse</b>
-直接发消息即可在当前会话和 Muse 聊天。发送照片或文件会保存到 Muse 的系统文件目录 <code>telegram-inbox/</code>，并通知 Muse。
-
-<b>会话</b>
-/chats 切换聊天 · /main 回到主聊天 · /new [标题] 新建聊天
-/history [条数] 历史消息 · /unread 未读消息数 · /stop 停止当前任务
-/rename &lt;标题&gt; 重命名 · /pin 置顶 · /unpin 取消置顶 · /archive 归档 · /unarchive 取消归档 · /delete 删除
-
-<b>Muse</b>
-/status 查看状态 · /approvals 处理待审批请求
-/autoapprove on|off|status 管理自动审批
-/autoapprove once on|off|status 管理仅本次允许的备用选项
-/watch on|off 开关实时进度转发
-/files 最近文件 · /feed 动态 · /goals 目标列表 · /goal &lt;ID&gt; 目标详情 · /ideas 点子 · /usage 套餐用量 · /wake 唤醒虚拟机
-
-<b>系统文件</b>
-/fs ls [路径] · /fs tree [路径] [深度] · /fs cat &lt;路径&gt; · /fs get &lt;路径&gt;
-/fs find &lt;名称&gt; · /fs stat &lt;路径&gt; · /fs mkdir &lt;路径&gt; · /fs mv &lt;源路径&gt; &lt;目标路径&gt; · /fs rm [-r] &lt;路径&gt;
-
-<b>管理</b>
-/profile 切换配置 · /login 更新登录 Cookie · /cancel 取消登录 · /update 更新并重启 · /raw &lt;方法&gt; [JSON] 直接调用网关"""
+COMMANDS = [("menu", "打开 Muse 管理面板")]
 
 
 # -- files ------------------------------------------------------------------------
@@ -628,6 +575,7 @@ class Bot:
         self.muse.on_down = self.muse_down
         self.muse.on_up = self.muse_up
         self.callbacks = collections.OrderedDict()
+        self.panel_prompts = {}  # one addressed input prompt per (chat, user)
         self.turns = {}            # chat_id -> Turn
         self.queues = collections.defaultdict(collections.deque)
         self.workers = {}
@@ -1045,9 +993,9 @@ class Bot:
     def on_message(self, msg, uid):
         chat_id = msg["chat"]["id"]
         text = msg.get("text") or ""
-        if text.startswith("/"):
-            head, _, rest = text.partition(" ")
-            name = head[1:].split("@", 1)[0].lower()
+        head, _, rest = text.partition(" ")
+        name = head[1:].split("@", 1)[0].lower() if head.startswith("/") else None
+        if name is not None and hasattr(self, "cmd_" + name):
             if name in ("login", "cancel"):
                 # Consume these in update order, before the next message can arrive.
                 return self.run_command(chat_id, uid, name, rest.strip(), msg)
@@ -1062,6 +1010,10 @@ class Bot:
                 if pending and pending[0] == self.profile and time.monotonic() < pending[1]:
                     return self.background(self.take_cookies, chat_id, msg, pending[0])
             return self.background(self.send, chat_id, "请先在与机器人的私聊中运行 /login，再发送登录信息。")
+        if text and msg.get("reply_to_message") and panel.take_reply(self, chat_id, uid, msg):
+            return
+        if name is not None:
+            return self.background(self.run_command, chat_id, uid, name, rest.strip(), msg)
         media = self.media_of(msg)
         if msg.get("document") and uid == chat_id == self.owner:
             with self.lock:
@@ -1078,14 +1030,14 @@ class Bot:
         if text.strip():
             self.enqueue(chat_id, ("text", text, time.time()))
 
-    def run_command(self, chat_id, uid, name, arg, msg):
+    def run_command(self, chat_id, uid, name, arg, msg, reply=None):
         fn = getattr(self, "cmd_" + name, None) if re.fullmatch(r"[a-z_]+", name) else None
         if fn is None:
-            return self.send(chat_id, f"未知命令 /{esc(name)}。用 /help 查看可用命令。")
+            return self.send(chat_id, f"未知命令 /{esc(name)}。请从左下角菜单打开管理面板。")
         if name in ("raw", "update", "login", "cancel", "profile") and uid != self.owner:
             return self.send(chat_id, "只有机器人所有者可以使用这个命令。")
         try:
-            fn(chat_id, arg, msg=msg, uid=uid)
+            fn(chat_id, arg, msg=msg, uid=uid, reply=reply)
         except AuthError:
             self.send(chat_id, "🔑 muse.ai 登录已过期，请用 /login 更新 Cookie。")
         except (GatewayError, TimeoutError, ValueError, ConnectionError, TelegramError) as e:
@@ -1097,6 +1049,8 @@ class Bot:
         chat_id = message.get("chat", {}).get("id") or uid
         mid = message.get("message_id")
         entry = self.callbacks.get(data[2:]) if data.startswith("c:") else None
+        if data.startswith("p:") and data[2:] in panel.PAGES:
+            entry = ("panel", (data[2:],))
         try:
             self.api.call("answerCallbackQuery", callback_query_id=cq["id"],
                           text=None if entry else "这个按钮已过期，请重新运行命令。")
@@ -1107,6 +1061,10 @@ class Bot:
         action, args = entry
         if action == "profile" and uid != self.owner:
             return
+        if action in ("panel", "panel_command", "panel_prompt", "panel_stop"):
+            args = (uid, *args)
+        if action == "panel_command" and args[1] in ("login", "cancel"):
+            return self._run_callback(chat_id, mid, action, args)
         self.background(self._run_callback, chat_id, mid, action, args)
 
     def _run_callback(self, chat_id, mid, action, args):
@@ -1766,25 +1724,28 @@ class Bot:
             t += f"\n<i>{esc(d['why'])}</i>"
         return t
 
-    def approval_row(self, d, resume=(None, None, None)):
+    def approval_row(self, d, resume=(None, None, None), from_panel=False):
         """Offer allow_always (or allow_once when unavailable) and deny."""
         from ..wait import ONCE, offers_once
         aid = d["approval_id"]
         row = []
         if offers_forever(d):
-            row.append(button("✅ 总是允许", self.cb("decide", aid, FOREVER, *resume)))
+            row.append(button("✅ 总是允许", self.cb("decide", aid, FOREVER, *resume, from_panel)))
         elif offers_once(d):
-            row.append(button("✅ 仅这一次", self.cb("decide", aid, ONCE, *resume)))
-        row.append(button("❌ 拒绝", self.cb("decide", aid, "deny", *resume)))
+            row.append(button("✅ 仅这一次", self.cb("decide", aid, ONCE, *resume, from_panel)))
+        row.append(button("❌ 拒绝", self.cb("decide", aid, "deny", *resume, from_panel)))
         return row
 
     def approval_markup(self, d, resume=(None, None, None)):
         return keyboard([self.approval_row(d, resume)])
 
-    def cb_decide(self, chat_id, mid, aid, decision, session_id, title, after_seq):
+    def cb_decide(self, chat_id, mid, aid, decision, session_id, title, after_seq, from_panel=False):
         with self.muse.gw() as g:
             backend.decide_approval(g, aid, decision)
         label = {FOREVER: "✅ 已设为总是允许", "allow_once": "✅ 已仅允许这一次"}.get(decision, "❌ 已拒绝")
+        if from_panel:
+            return panel.card(self, chat_id, mid, f"{label}：<code>{esc(aid)}</code>",
+                              [[panel.action(self, "🔐 查看待审批", "approvals")]], "home")
         self.send(chat_id, f"{label}：<code>{esc(aid)}</code>", silent=True)
         if mid:
             try:
@@ -1859,14 +1820,36 @@ class Bot:
                                else f"我从 Telegram 发来了一个文件。{note}"))
 
     # -- commands ---------------------------------------------------------------
+    def cmd_menu(self, chat_id, arg, uid=None, **_):
+        panel.show(self, chat_id, None, "home", uid)
+
     def cmd_start(self, chat_id, arg, **_):
-        self.send(chat_id, f"👋 已连接到 Muse，当前配置为 <code>{esc(self.profile)}</code>。"
-                           "直接发消息即可聊天，用 /help 查看命令。")
+        self.send(chat_id, "👋 直接发消息即可与 Muse 聊天。需要管理时，请发送 /menu。")
 
     def cmd_help(self, chat_id, arg, **_):
-        self.send(chat_id, HELP)
+        self.send(chat_id, "<b>Telegram 上的 Muse</b>\n发文字、照片或文件即可聊天。"
+                           "发送 /menu 打开管理面板。")
 
-    def cmd_stop(self, chat_id, arg, **_):
+    def cb_panel(self, chat_id, mid, uid, page):
+        panel.show(self, chat_id, mid, page, uid)
+
+    def cb_panel_command(self, chat_id, mid, uid, name, arg, back, target=None):
+        if target and target != (self.profile, self.chat_state(chat_id)["session_id"]):
+            return panel.show(self, chat_id, mid, "thread", uid)
+        panel.run(self, chat_id, mid, uid, name, arg, back)
+
+    def cb_panel_prompt(self, chat_id, mid, uid, key, target):
+        panel.prompt(self, chat_id, uid, key, target)
+
+    def cb_panel_stop(self, chat_id, mid, uid, started):
+        turn = self.active_turn(chat_id)
+        if turn and turn.started == started:
+            panel.run(self, chat_id, mid, uid, "stop", "", "home")
+        else:
+            panel.show(self, chat_id, mid, "home", uid)
+
+    def cmd_stop(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         cs = self.chat_state(chat_id)
         turn = self.active_turn(chat_id)
         sid = turn.session_id if turn else cs["session_id"]
@@ -1891,9 +1874,10 @@ class Bot:
         text = "⏹ 已停止 Muse 的当前任务。" if cancelled else "⏹ 已发送停止请求。Muse 当前没有正在运行的任务。"
         if dropped:
             text += f" 已清空队列中的 {dropped} 条消息。"
-        self.send(chat_id, text)
+        respond(chat_id, text)
 
-    def cmd_status(self, chat_id, arg, **_):
+    def cmd_status(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         cs = self.chat_state(chat_id)
         with self.muse.gw() as g:
             st = backend.status_data(g)
@@ -1921,20 +1905,21 @@ class Bot:
                  f"muse-cli {esc(__version__)}"]
         if ident.get("tagline") or ident.get("vibe"):
             lines.insert(1, f"<i>{esc(str(ident.get('tagline') or ident.get('vibe'))[:300])}</i>")
-        self.send(chat_id, "\n".join(lines))
+        respond(chat_id, "\n".join(lines))
 
     def cmd_main(self, chat_id, arg, **_):
         self.set_chat(chat_id, None, "主聊天")
         self.send(chat_id, "💬 已切换到<b>主聊天</b>。")
 
-    def cmd_new(self, chat_id, arg, **_):
+    def cmd_new(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         with self.muse.gw() as g:
             d = backend.session_start(g, arg or None)
         sid = d.get("session_id") or d.get("id") or (d.get("session") or {}).get("session_id")
         if not sid:
-            return self.send(chat_id, f"⚠️ Muse 未返回会话 ID：<code>{esc(json.dumps(d)[:300])}</code>")
+            return respond(chat_id, f"⚠️ Muse 未返回会话 ID：<code>{esc(json.dumps(d)[:300])}</code>")
         self.set_chat(chat_id, sid, arg or "新聊天")
-        self.send(chat_id, f"🆕 已进入新的分支聊天：<b>{esc(arg or '新聊天')}</b>")
+        respond(chat_id, f"🆕 已进入新的分支聊天：<b>{esc(arg or '新聊天')}</b>")
 
     def _sessions(self):
         with self.muse.gw() as g:
@@ -1946,38 +1931,47 @@ class Bot:
     def cmd_chats(self, chat_id, arg, **_):
         self.show_chats(chat_id, None, 0)
 
-    def show_chats(self, chat_id, mid, page):
+    def show_chats(self, chat_id, mid, page, from_panel=False):
         rows = self._sessions()
         cur = self.chat_state(chat_id)["session_id"]
         pages = max(1, (len(rows) + CHATS_PAGE - 1) // CHATS_PAGE)
         page = max(0, min(page, pages - 1))
-        btns = [[button("💬 主聊天" + (" ✓" if not cur else ""), self.cb("open", None, "主聊天"))]]
+        btns = [[button("💬 主聊天" + (" ✓" if not cur else ""), self.cb("open", None, "主聊天", from_panel))]]
         for r in rows[page * CHATS_PAGE:(page + 1) * CHATS_PAGE]:
             label = ("📌 " if r["pinned"] else "") + (r["title"] or "未命名")
             if r["session_id"] == cur:
                 label += " ✓"
-            btns.append([button(label, self.cb("open", r["session_id"], r["title"] or "未命名"))])
+            btns.append([button(label, self.cb("open", r["session_id"], r["title"] or "未命名", from_panel))])
         nav = []
         if page > 0:
-            nav.append(button("◀ 上一页", self.cb("chats_page", page - 1)))
+            nav.append(button("◀ 上一页", self.cb("chats_page", page - 1, from_panel)))
         if page < pages - 1:
-            nav.append(button("下一页 ▶", self.cb("chats_page", page + 1)))
+            nav.append(button("下一页 ▶", self.cb("chats_page", page + 1, from_panel)))
         btns.append(nav)
         text = f"共 {len(rows)} 个分支聊天，第 {page + 1}/{pages} 页。点击打开聊天。"
+        if from_panel:
+            btns.append([panel.action(self, "🆕 新建聊天", "new", back="chats"),
+                         panel.action(self, "📜 最近消息", "history", back="chats")])
+            btns.append([panel.link("当前聊天设置", "thread")])
+            return panel.card(self, chat_id, mid, "<b>聊天管理</b>\n\n" + text, btns, "home")
         if mid:
             self.edit(chat_id, mid, text, keyboard(btns), html=False)
         else:
             self.send(chat_id, text, keyboard(btns), html=False)
 
-    def cb_chats_page(self, chat_id, mid, page):
-        self.show_chats(chat_id, mid, page)
+    def cb_chats_page(self, chat_id, mid, page, from_panel=False):
+        self.show_chats(chat_id, mid, page, from_panel)
 
-    def cb_open(self, chat_id, mid, session_id, title):
+    def cb_open(self, chat_id, mid, session_id, title, from_panel=False):
         self.set_chat(chat_id, session_id, title)
+        if from_panel:
+            return panel.card(self, chat_id, mid, f"💬 已切换到<b>{esc(title)}</b>。直接发消息即可聊天。",
+                              [], "chats")
         self.send(chat_id, f"💬 已切换到<b>{esc(title) if session_id else '主聊天'}</b>。")
         self.cmd_history(chat_id, "3")
 
-    def cmd_history(self, chat_id, arg, **_):
+    def cmd_history(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         from ..wait import clean_text
         n = max(1, min(int(arg) if arg.strip().isdigit() else 10, 50))
         cs = self.chat_state(chat_id)
@@ -1988,9 +1982,12 @@ class Bot:
                 msgs.append(("🧑 你" if name == "message.user" else "🤖 Muse", clean_text(t)))
         msgs = msgs[-n:]
         if not msgs:
-            return self.send(chat_id, "这个聊天还没有消息。")
+            return respond(chat_id, "这个聊天还没有消息。")
         text = "\n\n".join(f"{who}: {t}" for who, t in msgs)
-        self.reply_long(chat_id, f"📜 {cs['title']}\n\n{text}", stem="history.txt")
+        body = f"📜 {cs['title']}\n\n{text}"
+        if reply and len(body) <= CHUNK:
+            return reply(chat_id, body, html=False)
+        self.reply_long(chat_id, body, stem="history.txt")
 
     def cmd_unread(self, chat_id, arg, **_):
         d = self.muse.call("chat.unread_count")
@@ -2053,25 +2050,38 @@ class Bot:
         if mid:
             self.edit(chat_id, mid, "已取消。", html=False)
 
-    def cmd_approvals(self, chat_id, arg, **_):
+    def cmd_approvals(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         with self.muse.gw() as g:
             pend = backend.pending_approvals(g)
         if not pend:
-            return self.send(chat_id, "没有待审批请求。"
+            return respond(chat_id, "没有待审批请求。"
                              + ("自动审批已开启（总是允许）。" if self.auto_approve else "自动审批已关闭。"))
+        if reply:
+            items, nav = panel.paginate(self, pend, arg, "approvals", "home")
+            rows = []
+            for a in items:
+                d = describe_approval(a)
+                rows.append([button(d.get("title") or d["approval_id"], self.cb("panel_approval", d))])
+            return reply(chat_id, f"<b>待审批</b> · {len(pend)} 项\n点选请求查看详情。", keyboard(rows + [nav]))
         for a in pend:
             d = describe_approval(a)
-            self.send(chat_id, self.approval_text(d), self.approval_markup(d))
+            respond(chat_id, self.approval_text(d), self.approval_markup(d))
         if len(pend) > 1:
-            self.send(chat_id, "也可以批量处理：",
+            respond(chat_id, "也可以批量处理：",
                       keyboard([[button("✅ 全部设为总是允许", self.cb("approve_all"))]]))
 
-    def cmd_autoapprove(self, chat_id, arg, **_):
+    def cb_panel_approval(self, chat_id, mid, approval):
+        row = self.approval_row(approval, from_panel=True)
+        panel.card(self, chat_id, mid, self.approval_text(approval), [row], "home")
+
+    def cmd_autoapprove(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         a = arg.strip().lower()
         parts = a.split()
         if parts and parts[0] == "once":
             if len(parts) > 2:
-                return self.send(chat_id, "用法：/autoapprove once on|off|status")
+                return respond(chat_id, "用法：/autoapprove once on|off|status")
             if len(parts) == 1 or parts[1] == "status":
                 pass
             elif parts[1] in ("on", "off"):
@@ -2084,8 +2094,8 @@ class Bot:
                 backend.save_config(cfg)
                 self.muse.reload()
             else:
-                return self.send(chat_id, "用法：/autoapprove once on|off|status")
-            self.send(chat_id, (
+                return respond(chat_id, "用法：/autoapprove once on|off|status")
+            respond(chat_id, (
                 "备用选项「仅这一次」已<b>开启</b>。自动审批开启时，没有「总是允许」选项的请求会尝试仅允许一次。"
                 if self.auto_allow_once else
                 "备用选项「仅这一次」已<b>关闭</b>。没有「总是允许」选项的请求需手动处理。"
@@ -2101,25 +2111,27 @@ class Bot:
             backend.save_config(cfg)
             self.muse.reload()
         elif a not in ("", "status"):
-            return self.send(chat_id, "用法：/autoapprove on|off|status")
+            return respond(chat_id, "用法：/autoapprove on|off|status")
         if self.auto_approve:
-            self.send(chat_id, "✅ 自动审批已<b>开启</b>，会优先选择「总是允许」。" +
+            respond(chat_id, "✅ 自动审批已<b>开启</b>，会优先选择「总是允许」。" +
                                ("没有该选项时，会尝试「仅这一次」。"
                                 if self.auto_allow_once else ""))
         else:
-            self.send(chat_id, "自动审批已<b>关闭</b>，审批请求会发到这里，请点按钮处理。")
+            respond(chat_id, "自动审批已<b>关闭</b>，审批请求会发到这里，请点按钮处理。")
 
-    def cmd_watch(self, chat_id, arg, **_):
+    def cmd_watch(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         a = arg.strip().lower()
         if a in ("on", "off"):
             with self.lock:
                 self.state["watch"] = a == "on"
                 self.save_state()
         on = self.state.get("watch")
-        self.send(chat_id, "👀 进度转发已<b>开启</b>，每隔几秒汇总发送工具和任务进度。"
+        respond(chat_id, "👀 进度转发已<b>开启</b>，每隔几秒汇总发送工具和任务进度。"
                   if on else "👀 进度转发已<b>关闭</b>。")
 
-    def cmd_files(self, chat_id, arg, **_):
+    def cmd_files(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         cs = self.chat_state(chat_id)
         rows, seen = [], set()
         for r in reversed(backend.file_rows(self.muse.history(cs["session_id"], 40))):
@@ -2127,10 +2139,10 @@ class Bot:
                 seen.add(r["path"])
                 rows.append(r)
         if not rows:
-            return self.send(chat_id, "最近的聊天消息里没有文件。")
+            return respond(chat_id, "最近的聊天消息里没有文件。")
         btns = [[button("📥 " + os.path.basename(r["path"].split("?")[0])[:50], self.cb("dl", r))]
                 for r in rows[:12]]
-        self.send(chat_id, "最近的文件按时间从新到旧排列，点选即可下载。", keyboard(btns), html=False)
+        respond(chat_id, "最近的文件按时间从新到旧排列，点选即可下载。", keyboard(btns), html=False)
 
     def cb_dl(self, chat_id, mid, r):
         if (r.get("byte_len") or 0) > UPLOAD_LIMIT:
@@ -2214,25 +2226,33 @@ class Bot:
         self.muse.fs(lambda fs: fs.delete(path, recursive=recursive))
         self.edit(chat_id, mid, f"🗑 已删除 /{path}", html=False)
 
-    def cmd_feed(self, chat_id, arg, **_):
+    def cmd_feed(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         n = int(arg) if arg.strip().isdigit() else 10
         rows = backend.feed_rows(self.muse.call("feed.list", query={"limit": n}), n)
         if not rows:
-            return self.send(chat_id, "暂无动态。")
-        self.send(chat_id, "📰 <b>动态</b>\n" + "\n".join(
+            return respond(chat_id, "暂无动态。")
+        respond(chat_id, "📰 <b>动态</b>\n" + "\n".join(
             f"• {esc(r['title'] or '未命名')} <i>{esc(r['date'] or '')}</i>" for r in rows))
 
-    def cmd_goals(self, chat_id, arg, **_):
+    def cmd_goals(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         rows = backend.goal_rows(self.muse.call("goals.list"))
         if not rows:
-            return self.send(chat_id, "暂无目标。")
-        self.send(chat_id, "🎯 <b>目标</b>\n" + "\n".join(
+            return respond(chat_id, "暂无目标。")
+        if reply:
+            items, nav = panel.paginate(self, rows, arg, "goals", "tools")
+            buttons = [[panel.action(self, r["title"] or "未命名", "goal", str(r["id"]), "tools")]
+                       for r in items]
+            return reply(chat_id, "<b>目标</b>\n点选目标查看详情。", keyboard(buttons + [nav]))
+        respond(chat_id, "🎯 <b>目标</b>\n" + "\n".join(
             f"• {esc(r['title'] or '未命名')} [{esc(status_label(r['status']))}] <code>{esc(r['id'])}</code>"
             for r in rows) + "\n\n使用 /goal &lt;ID&gt; 查看详情")
 
-    def cmd_goal(self, chat_id, arg, **_):
+    def cmd_goal(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         if not arg:
-            return self.send(chat_id, "用法：/goal &lt;ID&gt;，可用 /goals 查看目标 ID。")
+            return respond(chat_id, "用法：/goal &lt;ID&gt;，可用 /goals 查看目标 ID。")
         d = self.muse.call("goals.get", path_params={"id": arg.strip()})
         g = d.get("goal", d) if isinstance(d, dict) else {}
         head = ""
@@ -2242,16 +2262,21 @@ class Bot:
                 head += esc(g.get("subtitle") or g.get("description")) + "\n"
         body = json.dumps(d, indent=1, ensure_ascii=False)
         if len(body) > 3000:
-            self.send(chat_id, head or "目标详情")
+            respond(chat_id, head or "目标详情")
             return self.send_doc(chat_id, "goal.json", body.encode())
-        self.send(chat_id, f"{head}<pre>{esc(body)}</pre>")
+        respond(chat_id, f"{head}<pre>{esc(body)}</pre>")
 
-    def cmd_ideas(self, chat_id, arg, **_):
+    def cmd_ideas(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         rows = backend.idea_rows(self.muse.call("api.idea-cards.list"))
         if not rows:
-            return self.send(chat_id, "暂无点子。")
+            return respond(chat_id, "暂无点子。")
+        if reply:
+            buttons = [[button("▶️ 执行 · " + (r["title"] or "未命名"),
+                               self.cb("idea_exec", r["id"], r["title"]))] for r in rows[:15]]
+            return reply(chat_id, "<b>点子</b>\n点选要执行的点子。", keyboard(buttons))
         for r in rows[:15]:
-            self.send(chat_id, f"💡 <b>{esc(r['title'] or '未命名')}</b>"
+            respond(chat_id, f"💡 <b>{esc(r['title'] or '未命名')}</b>"
                                + (f"\n<i>{esc(r['section'])}</i>" if r.get("section") else ""),
                       keyboard([[button("▶️ 执行", self.cb("idea_exec", r["id"], r["title"]))]]),
                       silent=True)
@@ -2263,7 +2288,8 @@ class Bot:
         self.send(chat_id, f"▶️ Muse 正在处理 <b>{esc(title or idea_id)}</b>。"
                            "完成后会把回复发到这里。")
 
-    def cmd_usage(self, chat_id, arg, **_):
+    def cmd_usage(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         try:
             u = backend.summarize_usage(backend.fetch_usage(self.muse.config()))
         except AuthError as e:
@@ -2282,20 +2308,25 @@ class Bot:
         lines.append(f"额外额度：{bonus['value_label']}（永久有效）" if bonus else "额外额度：无")
         if u["upgrade"] and not u["paid"]:
             lines.append("升级套餐：https://muse.ai/settings")
-        self.send(chat_id, esc("\n".join(lines)))
+        respond(chat_id, esc("\n".join(lines)))
 
     def cmd_wake(self, chat_id, arg, **_):
         r = backend.wake_vm(self.muse.config())
         self.send(chat_id, f"⏰ 已请求唤醒虚拟机，HTTP 状态码为 {r.get('status')}"
                            f"<pre>{esc(json.dumps(r.get('body'), ensure_ascii=False)[:800])}</pre>")
 
-    def cmd_profile(self, chat_id, arg, **_):
+    def cmd_profile(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         rows = backend.list_profiles()
         btns = [[button(("✓ " if r["active"] else "") + r["name"] + ("" if r["cookies"] else "（未登录）"),
-                        self.cb("profile", r["name"]))] for r in rows]
-        self.send(chat_id, f"当前配置为 <b>{esc(self.profile)}</b>，点选即可切换。", keyboard(btns))
+                        self.cb("profile", r["name"], reply is not None))] for r in rows]
+        respond(chat_id, f"当前配置为 <b>{esc(self.profile)}</b>，点选即可切换。", keyboard(btns))
 
-    def cb_profile(self, chat_id, mid, name):
+    def cb_profile(self, chat_id, mid, name, from_panel=False):
+        if from_panel:
+            if name != self.profile:
+                self.switch_profile(name)
+            return panel.show(self, chat_id, mid, "settings", self.owner)
         if name == self.profile:
             return self.send(chat_id, f"当前已在使用 <b>{esc(name)}</b>。")
         self.switch_profile(name)
@@ -2314,21 +2345,23 @@ class Bot:
         self.muse.reload()
         self.ensure_monitors()
 
-    def cmd_login(self, chat_id, arg, **_):
+    def cmd_login(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         if chat_id != self.owner:
-            return self.send(chat_id, "请在与机器人的私聊中运行 /login。")
+            return respond(chat_id, "请在与机器人的私聊中运行 /login。")
         with self.lock:
             self.login_request = (self.profile, time.monotonic() + 300)
-        self.send(chat_id, "🔑 请在 5 分钟内发送 <code>muse-cli auth export</code> 导出的 "
+        respond(chat_id, "🔑 请在 5 分钟内发送 <code>muse-cli auth export</code> 导出的 "
                            "<code>cookies.txt</code>，或粘贴完整的 Cookie 行。验证格式后会删除该消息。"
                            "可用 /cancel 取消，普通消息仍会发给 Muse。")
 
-    def cmd_cancel(self, chat_id, arg, **_):
+    def cmd_cancel(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
         if chat_id != self.owner:
-            return self.send(chat_id, "请在与机器人的私聊中取消登录。")
+            return respond(chat_id, "请在与机器人的私聊中取消登录。")
         with self.lock:
             self.login_request = None
-        self.send(chat_id, "已退出登录流程。")
+        respond(chat_id, "已退出登录流程。")
 
     def check_login_document(self, chat_id, msg, media, pending):
         try:

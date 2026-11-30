@@ -343,6 +343,8 @@ muse-cli auth list --json
 
 ## Telegram bot
 
+发送 `/menu`（或在 Telegram 的命令菜单中点选它）即可打开管理面板，切换聊天、下载文件、处理审批或修改设置。直接发送文字、照片或文件会进入当前 Muse 聊天。面板只在主动调用时出现，可用「收起面板」关闭。原有命令仍可使用。
+
 Run your Muse entirely from Telegram: chat (replies stream into one message),
 answer Muse's questions with buttons, send photos and files, switch chats,
 approve, browse System Files, and more. `muse-cli telegram` talks to the
@@ -405,7 +407,7 @@ hop is about 0.1 s.
 
 | Command | What it does |
 |---|---|
-| `/help`, `/start` | command overview |
+| `/menu` | open the management panel |
 | `/status` | what Muse is doing now, identity, VM, profile, auto-approve |
 | `/stop` | stop Muse's current turn (the app's Stop button, `chat.cancel`) |
 | `/chats` | your side chats as buttons (paginated); tap to open |

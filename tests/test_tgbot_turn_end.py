@@ -12,8 +12,9 @@ import types
 
 import pytest
 
-from muse_cli import cli, tgapi, tgbot
-from muse_cli.tgapi import TelegramAPI, TelegramError
+from muse_cli import cli
+from muse_cli.telegram import tgapi, tgbot
+from muse_cli.telegram.tgapi import TelegramAPI, TelegramError
 from test_telegram import FakeTelegram, Server, ev
 
 OWNER = 1001

@@ -33,13 +33,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
-from . import __version__
-from . import cli
-from .conn import Muse as _SharedMuse, SharedConn, _safe_to_repeat  # noqa: F401 (re-exported)
-from .gateway import AuthError, GatewayError
+from .. import __version__
+from . import backend
+from ..conn import Muse as _SharedMuse, SharedConn, _safe_to_repeat  # noqa: F401 (re-exported)
+from ..gateway import AuthError, GatewayError
 from .tgapi import (CHUNK, UPLOAD_LIMIT, TelegramAPI, TelegramError, button, doc_name, esc,
                     file_kind, keyboard, md_to_html, needs_document, split_text)
-from .wait import (FOREVER, choose_auto_decision, describe_approval, event_name,
+from ..wait import (FOREVER, choose_auto_decision, describe_approval, event_name,
                    in_scope, offers_forever, pending_approvals)
 
 log = logging.getLogger("muse_cli.telegram")
@@ -148,11 +148,11 @@ def read_json(path):
 
 
 def config_path(home=None):
-    return os.path.join(home or cli.CONFIG_DIR, CONFIG_NAME)
+    return os.path.join(home or backend.config_dir(), CONFIG_NAME)
 
 
 def state_path(home=None):
-    return os.path.join(home or cli.CONFIG_DIR, STATE_NAME)
+    return os.path.join(home or backend.config_dir(), STATE_NAME)
 
 
 # -- Muse access ------------------------------------------------------------------
@@ -486,7 +486,7 @@ class Turn:
 
     def body(self):
         """Streamed text not yet shown in an earlier (pre-media) bubble."""
-        from .wait import clean_text
+        from ..wait import clean_text
         with self.lock:
             texts = [t[self.frozen.get(k, 0):] for k, t in self.parts.items()]
         return clean_text("\n\n".join(t for t in texts if t.strip()).strip())
@@ -539,7 +539,7 @@ def media_from_events(events, after_seq=0, upto=None):
             continue
         if e.get("event_name") not in MEDIA_EVENTS:
             continue
-        for r in cli.event_resources(e):
+        for r in backend.event_resources(e):
             if r["path"] in seen:
                 continue
             seen.add(r["path"])
@@ -568,7 +568,7 @@ def _on_off_state(value, default=False):
         return value
     if value is None:
         return default
-    return str(value).strip().lower() in cli.AUTO_ALLOW_ONCE_ON
+    return str(value).strip().lower() in backend.AUTO_ALLOW_ONCE_ON
 
 
 class _InFlightClaim:
@@ -595,7 +595,7 @@ class _InFlightClaim:
 class Bot:
     def __init__(self, api, muse=None, home=None, sync=False, clock=time.time):
         self.api = api
-        self.home = home or cli.CONFIG_DIR       # where telegram.json lives (fixed)
+        self.home = home or backend.config_dir()       # where telegram.json lives (fixed)
         self.conf = read_json(config_path(self.home))
         self.state = read_json(state_path(self.home))
         self.sync = sync                          # tests: run everything inline
@@ -634,12 +634,12 @@ class Bot:
         self.state.setdefault("watch", False)
         self.state.setdefault("sent_media", [])
         prof = self.state.get("profile")
-        if prof and prof != cli.PROFILE:
+        if prof and prof != backend.active_profile():
             try:
-                cli.activate_profile(cli.validate_profile_name(prof))
+                backend.activate_profile(backend.validate_profile_name(prof))
             except ValueError:
                 pass
-        self.state["profile"] = cli.PROFILE
+        self.state["profile"] = backend.active_profile()
 
     # -- config / state -------------------------------------------------------
     @property
@@ -656,7 +656,7 @@ class Bot:
 
     @property
     def profile(self):
-        return cli.PROFILE
+        return backend.active_profile()
 
     @property
     def auto_approve(self):
@@ -863,7 +863,7 @@ class Bot:
         """A delta.presentation arrived (subscription thread): start the download
         now and queue the send on the turn's media worker (one per turn, so the
         order is Muse's). The streamed bubble is split around the file."""
-        for r in cli.event_resources(ev):
+        for r in backend.event_resources(ev):
             path = r["path"]
             with turn.lock:
                 if path in turn.live_seen:
@@ -967,8 +967,8 @@ class Bot:
             "🔑 <b>muse.ai cookies expired</b> (profile <code>%s</code>), so Muse is unreachable.\n"
             "Re-export them on a computer with Chrome: <code>%s</code>, then send the cookies here "
             "with /login (or copy them to <code>%s</code> on this server). I keep retrying and "
-            "will tell you when it works again." % (esc(self.profile), esc(cli.cli_cmd("auth export")),
-                                                    esc(cli.COOKIES_FILE)))
+            "will tell you when it works again." % (esc(self.profile), esc(backend.cli_cmd("auth export")),
+                                                    esc(backend.cookies_file())))
 
     def auth_ok(self):
         if not self.state.get("auth_broken"):
@@ -1167,7 +1167,7 @@ class Bot:
                 threading.Thread(target=self._early_events, args=(turn, gw), daemon=True,
                                  name=f"tg-early-{chat_id}").start()
             try:
-                user_seq, _sid = cli.deliver(gw, cfg, text, turn.session_id, mark=turn.timing.mark)
+                user_seq, _sid = backend.deliver(gw, cfg, text, turn.session_id, mark=turn.timing.mark)
                 turn.timing.mark("delivered")
                 if bubble_t is not None:
                     bubble_t.join(timeout=30)
@@ -1239,7 +1239,7 @@ class Bot:
         delivery ack is still on its way. Only status lines and files are taken
         from here (text deltas come from the turn's own subscription), and it
         ends as soon as that subscription delivers its first record."""
-        from .wait import in_scope
+        from ..wait import in_scope
 
         def on_record(line):
             if turn.main_events.is_set():
@@ -1289,7 +1289,7 @@ class Bot:
         def on_event(line):
             turn.main_events.set()
             turn.on_event(line)
-        _code, res = cli.run_wait(
+        _code, res = backend.run_wait(
             cfg, turn.session_id, after_seq, TURN_TIMEOUT, require_running=require_running,
             on_event=on_event, auto_approve=self.auto_approve, connector=self.muse.connect,
             approver=self.approve_forever, auto_allow_once=self.auto_allow_once,
@@ -1642,7 +1642,7 @@ class Bot:
                                             "[%s %s] %s", aid, a.get("options"),
                                             a.get("kind"), a.get("scope"), a.get("title"))
                             continue
-                        cli.decide_approval(g, aid, decision)
+                        backend.decide_approval(g, aid, decision)
                     except Exception as e:  # noqa: BLE001 - any decide failure must release the claim
                         log.warning("auto-approve %s failed: %s", aid, e)
                         self._fail_claim(claim, aid)
@@ -1711,7 +1711,7 @@ class Bot:
 
     def approval_row(self, d, resume=(None, None, None)):
         """Offer allow_always (or allow_once when unavailable) and deny."""
-        from .wait import ONCE, offers_once
+        from ..wait import ONCE, offers_once
         aid = d["approval_id"]
         row = []
         if offers_forever(d):
@@ -1726,9 +1726,9 @@ class Bot:
 
     def cb_decide(self, chat_id, mid, aid, decision, session_id, title, after_seq):
         with self.muse.gw() as g:
-            cli.decide_approval(g, aid, decision)
-        label = {FOREVER: "✅ Always allowed", "allow_once": "✅ Allowed once"}.get(decision, "❌ Denied")
-        self.send(chat_id, f"{label}: <code>{esc(aid)}</code>", silent=True)
+            backend.decide_approval(g, aid, decision)
+        label = {FOREVER: "✅ 已设为总是允许", "allow_once": "✅ 已仅允许这一次"}.get(decision, "❌ 已拒绝")
+        self.send(chat_id, f"{label}：<code>{esc(aid)}</code>", silent=True)
         if mid:
             try:
                 self.api.call("editMessageReplyMarkup", chat_id=chat_id, message_id=mid,
@@ -1740,14 +1740,14 @@ class Bot:
 
     def cb_approve_all(self, chat_id, mid):
         with self.muse.gw() as g:
-            _r, pend = cli._pending(g)
+            pend = backend.pending_approvals(g)
             done = []
             for a in pend:
                 d = describe_approval(a)
                 if offers_forever(d):
-                    cli.decide_approval(g, d["approval_id"], FOREVER)
+                    backend.decide_approval(g, d["approval_id"], FOREVER)
                     done.append(d.get("title") or d["approval_id"])
-        self.send(chat_id, "✅ Always allowed: " + (esc(", ".join(done)) or "nothing pending"))
+        self.send(chat_id, "✅ 已设为总是允许：" + (esc(", ".join(done)) or "没有待审批请求"))
 
     def cb_answer(self, chat_id, mid, value):
         if mid:
@@ -1813,7 +1813,7 @@ class Bot:
         turn = self.active_turn(chat_id)
         sid = turn.session_id if turn else cs["session_id"]
         with self.muse.gw() as g:
-            r = cli.cancel_turn(g, sid)
+            r = backend.cancel_turn(g, sid)
         cancelled = bool(r.get("cancelled")) if isinstance(r, dict) else False
         with self.lock:
             dropped = len(self.queues[chat_id])
@@ -1838,10 +1838,10 @@ class Bot:
     def cmd_status(self, chat_id, arg, **_):
         cs = self.chat_state(chat_id)
         with self.muse.gw() as g:
-            st = cli.status_data(g)
+            st = backend.status_data(g)
         try:
             with self.muse.gw() as g:
-                server = cli.task_state(g, cs["session_id"]) or "未知"
+                server = backend.task_state(g, cs["session_id"]) or "未知"
         except (GatewayError, TimeoutError, ConnectionError, OSError) as e:
             server = f"未知（{str(e)[:80]}）"
         ident = st.get("identity") if isinstance(st.get("identity"), dict) else {}
@@ -1871,7 +1871,7 @@ class Bot:
 
     def cmd_new(self, chat_id, arg, **_):
         with self.muse.gw() as g:
-            d = cli.session_start(g, arg or None)
+            d = backend.session_start(g, arg or None)
         sid = d.get("session_id") or d.get("id") or (d.get("session") or {}).get("session_id")
         if not sid:
             return self.send(chat_id, f"⚠️ Muse returned no session id: <code>{esc(json.dumps(d)[:300])}</code>")
@@ -1880,7 +1880,7 @@ class Bot:
 
     def _sessions(self):
         with self.muse.gw() as g:
-            rows = cli.session_rows(g.call_json("sessions.list"))
+            rows = backend.session_rows(g.call_json("sessions.list"))
         threads = sorted((r for r in rows if r["thread"]), key=lambda r: r["updated"] or "", reverse=True)
         threads.sort(key=lambda r: not r["pinned"])
         return threads
@@ -1920,7 +1920,7 @@ class Bot:
         self.cmd_history(chat_id, "3")
 
     def cmd_history(self, chat_id, arg, **_):
-        from .wait import clean_text
+        from ..wait import clean_text
         n = max(1, min(int(arg) if arg.strip().isdigit() else 10, 50))
         cs = self.chat_state(chat_id)
         msgs = []
@@ -1949,7 +1949,7 @@ class Bot:
         cs = self._current_thread(chat_id)
         if cs:
             with self.muse.gw() as g:
-                cli.session_op(g, kind, cs["session_id"], title)
+                backend.session_op(g, kind, cs["session_id"], title)
         return cs
 
     def cmd_rename(self, chat_id, arg, **_):
@@ -1986,7 +1986,7 @@ class Bot:
 
     def cb_delete(self, chat_id, mid, session_id):
         with self.muse.gw() as g:
-            cli.session_op(g, "delete", session_id)
+            backend.session_op(g, "delete", session_id)
         if self.chat_state(chat_id)["session_id"] == session_id:
             self.set_chat(chat_id, None, "main chat")
         self.edit(chat_id, mid, "🗑 Deleted. Back in the main chat.", html=False)
@@ -1997,7 +1997,7 @@ class Bot:
 
     def cmd_approvals(self, chat_id, arg, **_):
         with self.muse.gw() as g:
-            _r, pend = cli._pending(g)
+            pend = backend.pending_approvals(g)
         if not pend:
             return self.send(chat_id, "没有待审批请求。"
                              + ("自动审批已开启（总是允许）。" if self.auto_approve else "自动审批已关闭。"))
@@ -2021,9 +2021,9 @@ class Bot:
                 with self.lock:
                     self.state["auto_allow_once"] = on
                     self.save_state()
-                cfg = cli.load_config()  # keep the CLI's setting for this profile in line
+                cfg = backend.load_config()  # keep the CLI's setting for this profile in line
                 cfg["auto_allow_once"] = on
-                cli.save_config(cfg)
+                backend.save_config(cfg)
                 self.muse.reload()
             else:
                 return self.send(chat_id, "用法：/autoapprove once on|off|status")
@@ -2038,9 +2038,9 @@ class Bot:
             with self.lock:
                 self.state["auto_approve"] = on
                 self.save_state()
-            cfg = cli.load_config()     # keep the CLI's setting for this profile in line
+            cfg = backend.load_config()     # keep the CLI's setting for this profile in line
             cfg["auto_approve"] = "always" if on else "off"
-            cli.save_config(cfg)
+            backend.save_config(cfg)
             self.muse.reload()
         elif a not in ("", "status"):
             return self.send(chat_id, "用法：/autoapprove on|off|status")
@@ -2064,7 +2064,7 @@ class Bot:
     def cmd_files(self, chat_id, arg, **_):
         cs = self.chat_state(chat_id)
         rows, seen = [], set()
-        for r in reversed(cli.file_rows(self.muse.history(cs["session_id"], 40))):
+        for r in reversed(backend.file_rows(self.muse.history(cs["session_id"], 40))):
             if r["path"] not in seen:
                 seen.add(r["path"])
                 rows.append(r)
@@ -2083,7 +2083,7 @@ class Bot:
 
     # /fs
     def cmd_fs(self, chat_id, arg, **_):
-        from .fs import fmt_size, norm
+        from ..fs import fmt_size, norm
         try:
             parts = shlex.split(arg)
         except ValueError as e:
@@ -2157,14 +2157,14 @@ class Bot:
 
     def cmd_feed(self, chat_id, arg, **_):
         n = int(arg) if arg.strip().isdigit() else 10
-        rows = cli.feed_rows(self.muse.call("feed.list", query={"limit": n}), n)
+        rows = backend.feed_rows(self.muse.call("feed.list", query={"limit": n}), n)
         if not rows:
             return self.send(chat_id, "Your feed is empty.")
         self.send(chat_id, "📰 <b>Feed</b>\n" + "\n".join(
             f"• {esc(r['title'] or '(untitled)')} <i>{esc(r['date'] or '')}</i>" for r in rows))
 
     def cmd_goals(self, chat_id, arg, **_):
-        rows = cli.goal_rows(self.muse.call("goals.list"))
+        rows = backend.goal_rows(self.muse.call("goals.list"))
         if not rows:
             return self.send(chat_id, "No goals.")
         self.send(chat_id, "🎯 <b>Goals</b>\n" + "\n".join(
@@ -2188,7 +2188,7 @@ class Bot:
         self.send(chat_id, f"{head}<pre>{esc(body)}</pre>")
 
     def cmd_ideas(self, chat_id, arg, **_):
-        rows = cli.idea_rows(self.muse.call("api.idea-cards.list"))
+        rows = backend.idea_rows(self.muse.call("api.idea-cards.list"))
         if not rows:
             return self.send(chat_id, "No idea cards right now.")
         for r in rows[:15]:
@@ -2200,25 +2200,25 @@ class Bot:
     def cb_idea_exec(self, chat_id, mid, idea_id, title):
         cs = self.chat_state(chat_id)
         with self.muse.gw() as g:
-            cli.idea_execute(g, idea_id, cs["session_id"])
+            backend.idea_execute(g, idea_id, cs["session_id"])
         self.send(chat_id, f"▶️ Muse is working on: <b>{esc(title or idea_id)}</b>. "
                            "Replies arrive here when they land.")
 
     def cmd_usage(self, chat_id, arg, **_):
         try:
-            u = cli.summarize_usage(cli.fetch_usage(self.muse.config()))
+            u = backend.summarize_usage(backend.fetch_usage(self.muse.config()))
         except AuthError as e:
             self.auth_problem(e)
             raise
-        self.send(chat_id, "📊 " + esc("\n".join(cli.usage_lines(u))))
+        self.send(chat_id, "📊 " + esc("\n".join(backend.usage_lines(u))))
 
     def cmd_wake(self, chat_id, arg, **_):
-        r = cli.wake_vm(self.muse.config())
+        r = backend.wake_vm(self.muse.config())
         self.send(chat_id, f"⏰ Wake requested: HTTP {r.get('status')}"
                            f"<pre>{esc(json.dumps(r.get('body'), ensure_ascii=False)[:800])}</pre>")
 
     def cmd_profile(self, chat_id, arg, **_):
-        rows = cli.list_profiles()
+        rows = backend.list_profiles()
         btns = [[button(("✓ " if r["active"] else "") + r["name"] + ("" if r["cookies"] else "（未登录）"),
                         self.cb("profile", r["name"]))] for r in rows]
         self.send(chat_id, f"Active profile: <b>{esc(self.profile)}</b>. Tap one to switch:", keyboard(btns))
@@ -2231,10 +2231,10 @@ class Bot:
                            f"Here: {esc(self.chat_state(chat_id)['title'])}")
 
     def switch_profile(self, name):
-        cli.validate_profile_name(name)
+        backend.validate_profile_name(name)
         self.stop_monitors()
         with self.lock:
-            cli.activate_profile(name)
+            backend.activate_profile(name)
             self.state["profile"] = name
             self.state.pop("auth_broken", None)
             self.save_state()
@@ -2246,7 +2246,7 @@ class Bot:
         self.send(chat_id, "🔑 Send the muse.ai cookies now: the <code>cookies.txt</code> file from "
                            "<code>muse-cli auth export</code>, or one line like "
                            "<code>hatch_sess=…; other=…</code>. I delete your message after reading it. "
-                           f"They replace <code>{esc(cli.COOKIES_FILE)}</code> (old one kept as .bak).")
+                           f"They replace <code>{esc(backend.cookies_file())}</code> (old one kept as .bak).")
 
     def take_cookies(self, chat_id, msg):
         self.awaiting.pop(chat_id, None)
@@ -2261,8 +2261,8 @@ class Bot:
             pass
         if "hatch_sess" not in text:
             return self.send(chat_id, "⚠️ No hatch_sess cookie in that, so nothing changed. /login to retry.")
-        cli.ensure_config_dir()
-        path = cli.COOKIES_FILE
+        backend.ensure_config_dir()
+        path = backend.cookies_file()
         if os.path.exists(path):
             os.replace(path, path + ".bak")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -2272,14 +2272,14 @@ class Bot:
         self.muse.reset()      # new cookies: reconnect with them
         try:
             with self.muse.gw() as g:
-                st = cli.status_data(g)
+                st = backend.status_data(g)
             self.send(chat_id, f"✅ Cookies saved and working (VM <code>{esc(st.get('vm_id'))}</code>).")
             self.ensure_monitors(restart=True)
         except Exception as e:  # noqa: BLE001
             self.send(chat_id, f"⚠️ Saved, but Muse still refuses: {esc(str(e)[:300])}")
 
     def cmd_update(self, chat_id, arg, msg=None, **_):
-        from .update import upgrade_argv
+        from ..update import upgrade_argv
         argv = upgrade_argv()
         self.send(chat_id, f"⬆️ Running <code>{esc(' '.join(argv))}</code>…")
         try:
@@ -2309,7 +2309,7 @@ class Bot:
         os.execv(sys.executable, argv)
 
     def cmd_raw(self, chat_id, arg, **_):
-        from .gateway import ROUTES
+        from ..gateway import ROUTES
         method, _, body = arg.strip().partition(" ")
         if not method:
             return self.send(chat_id, "Usage: /raw &lt;method&gt; [json body]; path params go in "
@@ -2324,7 +2324,7 @@ class Bot:
         if isinstance(payload, dict) and isinstance(payload.get("_params"), dict):
             pp = payload.pop("_params")
         with self.muse.gw() as g:
-            res = cli.raw_call(g, method, payload, pp)
+            res = backend.raw_call(g, method, payload, pp)
         text = res if isinstance(res, str) else json.dumps(res, indent=1, ensure_ascii=False)
         self.reply_long(chat_id, text, stem=f"{method}.json", pre=True)
 
@@ -2360,7 +2360,7 @@ class Bot:
         """Forward complete assistant messages that no bot turn delivered.
         Everything after the watermark is read from history, so events missed
         while a subscription was down are caught up (LIMIT: how far back)."""
-        from .wait import clean_text
+        from ..wait import clean_text
         if self.session_busy(session_id):
             return
         evs = self.muse.history(session_id, limit)
@@ -2440,7 +2440,7 @@ class Bot:
         except TelegramError as e:
             if e.code in (401, 404):
                 log.error("Telegram rejected the bot token (%s); fix it with `%s`", e.code,
-                          cli.cli_cmd("telegram setup"))
+                          backend.cli_cmd("telegram setup"))
                 return offset, 60
             if e.code == 409:
                 log.error("another process is polling this bot (409 Conflict)")
@@ -2631,7 +2631,7 @@ def pair(api, code, timeout=600, out=print, sleep=time.sleep):
                 uid = m["from"]["id"]
                 try:
                     api.call("sendMessage", chat_id=m["chat"]["id"],
-                             text="✅ Paired with muse-cli. Only you can use this bot now.")
+                             text="✅ Paired with muse-backend. Only you can use this bot now.")
                     api.call("getUpdates", offset=offset, timeout=0, _http_timeout=15)
                 except Exception:  # noqa: BLE001
                     pass
@@ -2640,7 +2640,7 @@ def pair(api, code, timeout=600, out=print, sleep=time.sleep):
 
 
 def cmd_tg_setup(args, stdin=None, api_factory=TelegramAPI, pair_fn=pair):
-    cli.ensure_config_dir()
+    backend.ensure_config_dir()
     path = config_path()
     conf = read_json(path)
     token = read_token(stdin)
@@ -2693,17 +2693,17 @@ def cmd_tg_setup(args, stdin=None, api_factory=TelegramAPI, pair_fn=pair):
         pass
     print(f"saved {path} (mode 600)")
     print("Next:")
-    print(f"  {cli.cli_cmd('telegram install-service')}   # run it as a systemd service")
-    print(f"  {cli.cli_cmd('telegram run')}               # or run it in this terminal")
+    print(f"  {backend.cli_cmd('telegram install-service')}   # run it as a systemd service")
+    print(f"  {backend.cli_cmd('telegram run')}               # or run it in this terminal")
 
 
 def service_name(profile):
-    return "muse-telegram.service" if profile == cli.DEFAULT_PROFILE else f"muse-telegram-{profile}.service"
+    return "muse-telegram.service" if profile == backend.DEFAULT_PROFILE else f"muse-telegram-{profile}.service"
 
 
 def service_unit(exe, profile, user_mode, home, path_env, user=None):
     """systemd unit text for `muse-cli [--profile X] telegram run`, Restart=always."""
-    flag = "" if profile == cli.DEFAULT_PROFILE else f" --profile {profile}"
+    flag = "" if profile == backend.DEFAULT_PROFILE else f" --profile {profile}"
     service = ["[Service]", "Type=simple"]
     if not user_mode and user:
         service.append(f"User={user}")
@@ -2732,7 +2732,7 @@ def find_exe():
 
 def cmd_tg_install_service(args):
     if not os.path.exists(config_path()):
-        print(f"run `{cli.cli_cmd('telegram setup')}` first", file=sys.stderr)
+        print(f"run `{backend.cli_cmd('telegram setup')}` first", file=sys.stderr)
         sys.exit(2)
     user_mode = args.user
     if not user_mode and os.geteuid() != 0 and not args.dry_run:
@@ -2744,8 +2744,8 @@ def cmd_tg_install_service(args):
     path_env = ":".join(dict.fromkeys([os.path.dirname(exe), os.path.join(home, ".local", "bin"),
                                        "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin",
                                        "/sbin", "/bin"]))
-    name = service_name(cli.PROFILE)
-    text = service_unit(exe, cli.PROFILE, user_mode, home, path_env,
+    name = service_name(backend.active_profile())
+    text = service_unit(exe, backend.active_profile(), user_mode, home, path_env,
                         user=pwd.getpwuid(os.getuid()).pw_name)
     unit_dir = os.path.join(home, ".config", "systemd", "user") if user_mode else "/etc/systemd/system"
     unit_path = os.path.join(unit_dir, name)
@@ -2779,14 +2779,14 @@ def cmd_tg_status(args):
     path = config_path()
     conf = read_json(path)
     st = read_json(state_path())
-    info = {"config": path, "configured": bool(conf.get("token")), "profile": cli.PROFILE}
+    info = {"config": path, "configured": bool(conf.get("token")), "profile": backend.active_profile()}
     if os.path.exists(path):
         info["config_mode"] = oct(os.stat(path).st_mode & 0o777)
     info.update(owner_id=conf.get("owner_id"), allowed_user_ids=conf.get("allowed_user_ids"),
                 bot=conf.get("bot_username"), auto_approve=st.get("auto_approve", True),
                 auto_allow_once=_on_off_state(st.get("auto_allow_once", False), False),
-                watch=st.get("watch", False), muse_profile=st.get("profile") or cli.PROFILE,
-                chats=(st.get("chats") or {}).get(st.get("profile") or cli.PROFILE))
+                watch=st.get("watch", False), muse_profile=st.get("profile") or backend.active_profile(),
+                chats=(st.get("chats") or {}).get(st.get("profile") or backend.active_profile()))
     if conf.get("token") and not args.offline:
         try:
             info["bot"] = "@" + TelegramAPI(conf["token"]).call("getMe", _http_timeout=15)["username"]
@@ -2794,7 +2794,7 @@ def cmd_tg_status(args):
         except Exception as e:  # noqa: BLE001
             info["token_ok"] = False
             info["token_error"] = str(e)
-    name = service_name(cli.PROFILE)
+    name = service_name(backend.active_profile())
     info["service"] = {"unit": name, "state": "not installed"}
     if shutil.which("systemctl"):
         for mode in ([], ["--user"]):
@@ -2803,7 +2803,7 @@ def cmd_tg_status(args):
             if r.returncode == 0 or state in ("activating", "failed", "deactivating"):
                 info["service"] = {"unit": name, "scope": "user" if mode else "system", "state": state}
                 break
-    cli.out(info)
+    backend.out(info)
 
 
 def cmd_tg_run(args):
@@ -2813,7 +2813,7 @@ def cmd_tg_run(args):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     conf = read_json(config_path())
     if not conf.get("token"):
-        print(f"not set up: run `{cli.cli_cmd('telegram setup')}`", file=sys.stderr)
+        print(f"not set up: run `{backend.cli_cmd('telegram setup')}`", file=sys.stderr)
         sys.exit(2)
     bot = Bot(TelegramAPI(conf["token"]))
     try:

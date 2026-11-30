@@ -2485,7 +2485,7 @@ def main(argv=None):
     p = sub.add_parser("stop", help="stop Muse's current turn (like the app's Stop button)")
     p.add_argument("--thread", default=None, help="side chat session id (default: main chat)")
     p.set_defaults(fn=cmd_stop)
-    from .tgbot import add_telegram_parser
+    from .telegram import add_telegram_parser
     add_telegram_parser(sub)
     sub.add_parser("update", help="upgrade this install to the latest release").set_defaults(fn=cmd_update)
     p = sub.add_parser("fs", help="browse/read/write Muse's System Files (agent home)")

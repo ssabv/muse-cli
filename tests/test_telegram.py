@@ -8,8 +8,9 @@ import types
 
 import pytest
 
-from muse_cli import cli, tgapi, tgbot
-from muse_cli.tgapi import TelegramAPI, TelegramError
+from muse_cli import cli
+from muse_cli.telegram import tgapi, tgbot
+from muse_cli.telegram.tgapi import TelegramAPI, TelegramError
 
 OWNER = 1001
 STRANGER = 666
@@ -627,7 +628,7 @@ def test_approve_forever_connection_error_retries(env, monkeypatch):
             raise ConnectionError("gateway down")
         env.s.decided.append((aid, decision))
 
-    monkeypatch.setattr(tgbot.cli, "decide_approval", fake_decide)
+    monkeypatch.setattr(tgbot.backend, "decide_approval", fake_decide)
     item = {"approval_id": "a9", "title": "Share info with example.com",
             "kind": "network_access", "scope": "example.com", "options": ["allow_once", "deny"]}
     assert env.bot.approve_forever([item]) == []
@@ -685,7 +686,7 @@ def test_inflight_waiter_sees_done_without_double_decide(env, monkeypatch):
             time.sleep(0.3)
         env.s.decided.append((aid, decision))
 
-    monkeypatch.setattr(tgbot.cli, "decide_approval", fake_decide)
+    monkeypatch.setattr(tgbot.backend, "decide_approval", fake_decide)
     item = {"approval_id": "a9", "title": "Share info with example.com",
             "kind": "network_access", "scope": "example.com", "options": ["allow_once", "deny"]}
     results = {}
@@ -722,7 +723,7 @@ def test_inflight_waiter_decides_after_first_failure(env, monkeypatch):
             raise ConnectionError("gateway down")
         env.s.decided.append((aid, decision))
 
-    monkeypatch.setattr(tgbot.cli, "decide_approval", fake_decide)
+    monkeypatch.setattr(tgbot.backend, "decide_approval", fake_decide)
     item = {"approval_id": "a9", "title": "Share info with example.com",
             "kind": "network_access", "scope": "example.com", "options": ["allow_once", "deny"]}
     results = {}
@@ -760,7 +761,7 @@ def test_inflight_waiter_takes_over_after_timeout(env, monkeypatch):
             return
         env.s.decided.append((aid, decision))
 
-    monkeypatch.setattr(tgbot.cli, "decide_approval", fake_decide)
+    monkeypatch.setattr(tgbot.backend, "decide_approval", fake_decide)
     item = {"approval_id": "a9", "title": "Share info with example.com",
             "kind": "network_access", "scope": "example.com", "options": ["allow_once", "deny"]}
     results = {}
@@ -813,7 +814,7 @@ def test_on_pending_waits_for_inflight_claim(env, monkeypatch):
             time.sleep(0.3)
         env.s.decided.append((aid, decision))
 
-    monkeypatch.setattr(tgbot.cli, "decide_approval", fake_decide)
+    monkeypatch.setattr(tgbot.backend, "decide_approval", fake_decide)
     item = {"approval_id": "a9", "title": "Share info with example.com",
             "kind": "network_access", "scope": "example.com", "options": ["allow_once", "deny"]}
     results = {}
@@ -851,7 +852,7 @@ def test_on_pending_takes_over_after_inflight_failure(env, monkeypatch):
             raise ConnectionError("gateway down")
         env.s.decided.append((aid, decision))
 
-    monkeypatch.setattr(tgbot.cli, "decide_approval", fake_decide)
+    monkeypatch.setattr(tgbot.backend, "decide_approval", fake_decide)
     item = {"approval_id": "a9", "title": "Share info with example.com",
             "kind": "network_access", "scope": "example.com", "options": ["allow_once", "deny"]}
     results = {}
@@ -888,7 +889,7 @@ def test_on_pending_concurrent_waiters_notify_once(env, monkeypatch):
             time.sleep(0.3)
         env.s.decided.append((aid, decision))
 
-    monkeypatch.setattr(tgbot.cli, "decide_approval", fake_decide)
+    monkeypatch.setattr(tgbot.backend, "decide_approval", fake_decide)
     item = {"approval_id": "a9", "title": "Share info with example.com",
             "kind": "network_access", "scope": "example.com", "options": ["allow_once", "deny"]}
 
@@ -927,7 +928,7 @@ def test_on_pending_inflight_failure_notifies_nothing(env, monkeypatch):
             time.sleep(0.3)
         raise ConnectionError("gateway down")
 
-    monkeypatch.setattr(tgbot.cli, "decide_approval", fake_decide)
+    monkeypatch.setattr(tgbot.backend, "decide_approval", fake_decide)
     item = {"approval_id": "a9", "title": "Share info with example.com",
             "kind": "network_access", "scope": "example.com", "options": ["allow_once", "deny"]}
     results = {}
@@ -1770,7 +1771,7 @@ def test_monitor_download_failure_notice_once(env):
 
 
 def test_media_kinds_and_size_limits(env):
-    from muse_cli.tgapi import file_kind
+    from muse_cli.telegram.tgapi import file_kind
     assert file_kind("a.webp", "image/webp", 500) == "photo"
     assert file_kind("a.webp", "image/webp", 11 * 1024 * 1024) == "document"
     assert file_kind("v.mp4", "video/mp4") == "video"
@@ -2159,7 +2160,7 @@ def test_profile_reload_without_change_keeps_connection(home):
 
 def test_telegram_calls_run_on_warm_pool_threads(monkeypatch):
     import threading as _th
-    from muse_cli.tgapi import TelegramAPI
+    from muse_cli.telegram.tgapi import TelegramAPI
     api = TelegramAPI(TOKEN)
     names = []
 
@@ -2198,7 +2199,7 @@ def test_curl_sessions_are_never_shared_between_threads(monkeypatch):
     created session must not bypass the warm pool."""
     import threading as _th
     import types
-    from muse_cli.tgapi import TelegramAPI
+    from muse_cli.telegram.tgapi import TelegramAPI
     made = []
 
     class FakeSession:
@@ -2451,7 +2452,7 @@ def test_background_undecidable_approval_gets_allow_once_buttons(env):
     assert sum("🔐" in (t or "") for t in env.tg.texts()) == 1
     press(env, "✅ 仅这一次")
     assert env.s.decided == [("a9", "allow_once")]
-    assert "Allowed once" in env.tg.texts()[-1]
+    assert "已仅允许这一次" in env.tg.texts()[-1]
 
 
 def test_turn_needs_approval_buttons_match_offered_options(env):

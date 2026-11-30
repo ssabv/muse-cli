@@ -267,7 +267,7 @@ def test_auth_export_writes_profile_cookies(home, monkeypatch, capsys):
     monkeypatch.setattr(cli.shutil, "which", lambda _n: "/usr/bin/agent-browser")
     jar = [{"domain": ".muse.ai", "name": "hatch_sess", "value": "v", "path": "/"}]
     monkeypatch.setattr(cli, "_browser_cookies", lambda: (jar, None))
-    cli.main(["--profile", "work", "auth", "export"])
+    cli.main(["--profile", "work", "auth", "export", "--browser", "agent-browser"])
     d = os.path.join(base(home), "profiles", "work")
     f = os.path.join(d, "cookies.txt")
     assert "hatch_sess\tv" in open(f).read()

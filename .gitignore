@@ -5,11 +5,13 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+uv.lock
 
 # Local secrets and state (never commit)
 cookies.txt
 agent-cookies.json
 config.json
+tokens.json
 *.har
 
 # OS
@@ -17,3 +19,6 @@ config.json
 
 # Firebase local cache
 .firebase/
+
+# OpenTUI app dependencies
+node_modules/

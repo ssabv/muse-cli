@@ -12,7 +12,9 @@ fails and report it.
 The `muse-cli` package (from the fork github.com/thoitiettxl-cyber/muse-cli,
 not PyPI) talks to the muse.ai personal gateway
 directly. No browser needed after the one-time cookie export. Every command
-prints JSON.
+prints JSON except the interactive ones: `muse-cli` with no arguments (the
+full-screen app on a terminal, else the plain chat), `muse-cli tui` and
+`muse-cli chat`. They are for humans. Agents should never run them.
 
 ## 1. Install
 
@@ -37,16 +39,50 @@ muse-cli --help >/dev/null && echo cli-ok   # proves the install + deps resolve
 ## 2. Auth
 
 The CLI stores the user's muse.ai browser login at
-`~/.config/muse-cli/cookies.txt` (mode 0600). Chrome hides those cookies
-until remote debugging is on. Walk the user through the steps below and wait
-for them. Do not run `muse-cli auth export` before they say the Chrome
-switch is on and a logged-in muse.ai tab is open.
+`~/.config/muse-cli/cookies.txt` (mode 0600). Access and gateway tokens are
+cached for 15 minutes in `tokens.json` (mode 0600) and refetched when refused. When a later command fails
+with `auth error`, the cookies expired: repeat this step.
 
-Access and gateway tokens are fetched fresh on every run; only cookies
-persist. When a later command fails with `auth error`, the cookies expired:
-repeat 2b (or 2c).
+Easiest on any system: if the user uses Firefox, ask them to log in at
+https://muse.ai/ there and confirm, then run `muse-cli auth export` (no
+prompt, no Node.js; Firefox may stay open). Success ends with
+`(from firefox (<profile>))`. Force it with `--browser firefox`. Plain
+`auth export` already tries Firefox, after Chromium browsers on macOS.
 
-### 2a. Cookie reader
+### 2a. macOS: read the browser directly (try this first)
+
+Needs no Node.js and no debugging port. The user must be logged in at
+https://muse.ai/ in Chrome, Brave, Arc, Edge or Chromium (any profile; the
+browser can be closed). Ask them to confirm, then:
+
+```bash
+muse-cli auth export
+test -s ~/.config/muse-cli/cookies.txt && echo auth-ok
+muse-cli status
+```
+
+The first run makes macOS show a dialog asking whether `security` may use the
+browser's "Safe Storage" key. Tell the user to click **Allow** (or **Always
+Allow**) and wait for them; do not retry in a loop while the dialog is open.
+Success is `saved N muse.ai cookies to ... (from chrome (Default))`. The
+cookie values are never printed; do not print the cookies file either.
+
+- `no muse.ai login (hatch_sess) in ...`: they are not logged in in any
+  supported browser. Ask them to log in at https://muse.ai/ and rerun. The
+  cookies file on disk was kept.
+- `could not read '... Safe Storage' from the keychain`: they denied the
+  dialog or it timed out. Rerun and have them click Allow.
+- To target one browser: `muse-cli auth export --browser brave` (also
+  `chrome`, `arc`, `edge`, `chromium`). Safari is not supported; use 2d.
+- Expired cookies are ignored. Empty or expired `hatch_sess` cookies never
+  replace a saved login. Unreadable profiles are skipped if another works.
+- Only cookies valid for `muse.ai` are exported, not subdomain-only cookies.
+- `cookie database changed while reading ...`: close that browser and rerun
+  once. The command retries a changing database at most three times.
+- On Linux or Windows without a Firefox login, or if the Mac route is not
+  possible, use 2b.
+
+### 2b. Other systems: cookie reader (agent-browser)
 
 ```bash
 command -v node >/dev/null && node --version
@@ -69,13 +105,14 @@ or by installing with the same rights they use for other global npm tools.
 Do not sudo unless they tell you to.
 
 If `node` or `npm` is missing, stop. Tell them to install Node.js LTS from
-https://nodejs.org, open a new terminal, and come back. Offer 2c if they
+https://nodejs.org, open a new terminal, and come back. Offer 2d if they
 would rather not install Node.
 
-### 2b. Chrome, then export
+### 2c. Other systems: Chrome, then export
 
-Tell the user to do all of this in the Google Chrome window they already
-use for muse.ai. Needs Chrome 144 or newer. Wait until they confirm:
+Chrome hides its cookies until remote debugging is on. Walk the user through
+this in the Google Chrome window they already use for muse.ai. Needs Chrome
+144 or newer. Wait until they confirm, and do not run `auth export` before:
 
 1. Address bar: `chrome://inspect/#remote-debugging`
 2. Turn on remote debugging ("Allow remote debugging for this browser instance").
@@ -85,7 +122,7 @@ use for muse.ai. Needs Chrome 144 or newer. Wait until they confirm:
 Then:
 
 ```bash
-muse-cli auth export
+muse-cli auth export --browser agent-browser
 test -s ~/.config/muse-cli/cookies.txt && echo auth-ok
 ```
 
@@ -103,14 +140,14 @@ in a loop:
   opens another profile, and it does not have their muse.ai login.
 - "no muse.ai tab": Chrome connected. They still need https://muse.ai/ open
   and in front in that same window.
-- "no hatch_sess" / "do not include hatch_sess": the tab is open and they
-  are logged out. The cookies file on disk was kept.
-- "daemon already running": `agent-browser close`, then `muse-cli auth export` once.
-- `agent-browser` not found: back to 2a.
+- "no hatch_sess" / "do not include a valid hatch_sess": the tab is open but
+  the login is missing, empty or expired. The cookies file on disk was kept.
+- "daemon already running": `agent-browser close`, then `muse-cli auth export --browser agent-browser` once.
+- `agent-browser` not found: back to 2b.
 
-### 2c. Copy cookies by hand
+### 2d. Copy cookies by hand
 
-Use this when Node is unavailable, or the user does not want remote debugging on.
+Use this when Node is unavailable, the browser is Safari, or the user does not want remote debugging on.
 
 1. They are logged in at https://muse.ai/ in Chrome.
 2. DevTools (F12) → Application → Cookies → `https://muse.ai`.
@@ -121,7 +158,7 @@ Use this when Node is unavailable, or the user does not want remote debugging on
 hatch_sess=VALUE; other_name=other_value
 ```
 
-A Netscape jar or `{"hatch_sess": "..."}` JSON also works.
+A Netscape jar (only `muse.ai` rows are read) or `{"hatch_sess": "..."}` JSON also works.
 
 4. `chmod 600 ~/.config/muse-cli/cookies.txt`
 5. `test -s ~/.config/muse-cli/cookies.txt && echo auth-ok`, then `muse-cli status`.
@@ -150,11 +187,20 @@ muse-cli files --limit 20                               # images/videos the agen
 muse-cli download <seq|message-id|sandbox://...> -o DIR # save them locally
 muse-cli history --limit 3 --download DIR               # save files from these messages
 muse-cli send "make an image of X" --wait 300 --download DIR
-muse-cli feed --limit 5
-muse-cli goals
-muse-cli ideas
+muse-cli feed --limit 5                                 # also: feed-status, feed-prompt
+muse-cli goals                                          # one goal: muse-cli goal <id>
+muse-cli ideas                                          # one idea: muse-cli idea <id>
 muse-cli unread
 muse-cli seen <thread-id>
+muse-cli tasks                                          # scheduled tasks (id, schedule, next_run)
+muse-cli task-runs --job <task-id> --limit 5            # what recent runs did
+muse-cli voices --search calm --limit 5                 # voice catalog; --gender F|M|N --accent --tone
+muse-cli voice                                          # current voice
+muse-cli email                                          # Muse Mail mailbox + threads
+muse-cli email-thread <thread-id>                       # also: email-message <id>
+muse-cli email-attachment <message-id> <index> -o DIR
+muse-cli peers                                          # Trusted Network status / connected agents
+muse-cli export-data -o DIR                             # full data export ZIP (can be hundreds of MB)
 ```
 
 Management (visible side effects, confirm with the user first when destructive):
@@ -162,6 +208,7 @@ Management (visible side effects, confirm with the user first when destructive):
 ```bash
 muse-cli feed-react <unit-id> love
 muse-cli idea-exec <idea-id>          # the agent acts on the idea (real work)
+muse-cli task-run <task-id>           # runs a scheduled task now (real work)
 muse-cli session-start --title "x"    # new side chat
 muse-cli session-rename <id> "title"  # also: pin, unpin, archive, unarchive, delete
 muse-cli wake
@@ -339,7 +386,7 @@ Muse's current turn from the terminal (`chat.cancel`).
 
 ## Escape hatch
 
-`muse-cli raw <method> --body '{...}' [--param k=v]` calls any of the 258
+`muse-cli raw <method> --body '{...}' [--param k=v]` calls any of the 402
 gateway methods in `routes.json`. Prefer the named commands above; use raw
 only for methods with no wrapper.
 
@@ -350,6 +397,23 @@ only for methods with no wrapper.
   than the wait: the message still landed, confirm with `history`. The reply
   is matched as a genuine answer, not background chatter.
 - `send --wait 0` is fire-and-forget (no polling).
+- `send --download DIR` keeps waiting after the reply until the thread has been
+  quiet for 15 s (so it always takes at least that long), because generated
+  images and videos arrive as separate messages after the text. The wait stops
+  at `--wait`; if that comes first the result has a `download_note` and files
+  may be missing.
+- `idea-exec --thread` may be ignored by the server; the run can land in the
+  main chat.
+- Muse Mail, the Trusted Network (`peers`) and some other features are
+  enabled per account. `email` failing with `email_not_enabled` (exit 3) means
+  the account has no Muse Mail, not a broken install. `peers` prints
+  `availability: "disabled"` and a note when the Trusted Network is off.
+- `export-data` writes the user's entire agent data (workspace, chats) to
+  disk. It takes about 20 s for a few hundred MB. Run it only when asked, and
+  keep the ZIP private.
+- Running `muse-cli` with no command opens the full-screen app (or the plain
+  chat without Bun) and blocks on the terminal. From an agent, always pass an explicit command such as `status` or
+  `send`.
 - `history` without `--thread` reads the main chat only.
 - `invite` prints "none yet" until the code exists. The code is created
   when the Invite friends sheet is opened in the app, or by `invite

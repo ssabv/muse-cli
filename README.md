@@ -9,7 +9,7 @@ Talk to your personal muse.ai AI agent from the terminal.
 [![Downloads](https://img.shields.io/pepy/dt/muse-cli?style=for-the-badge)](https://pepy.tech/project/muse-cli)
 [![License: MIT](https://img.shields.io/github/license/nikships/muse-cli?style=for-the-badge)](https://github.com/nikships/muse-cli/blob/main/LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/nikships/muse-cli?style=for-the-badge)](https://github.com/nikships/muse-cli/stargazers)
-[![Website](https://img.shields.io/badge/website-live-3fb950?style=for-the-badge)](https://muse-cli-site.web.app)
+[![Website](https://img.shields.io/badge/website-live-3fb950?style=for-the-badge)](https://muse-cli-web.web.app)
 
 </div>
 
@@ -19,9 +19,10 @@ https://github.com/user-attachments/assets/8c9aefe8-c5a4-4e4b-9393-48e2325f99a9
 
 A command-line client for your personal muse.ai AI agent: chat from the terminal, automate it with scripts, and manage side chats, feed, goals, ideas, and sessions without opening a browser. It speaks the app's own gateway protocol directly: HTTPS auth, then an encrypted Noise-XX WebSocket to your personal VM.
 
+- **A full-screen app:** `muse-cli` opens a chat app built on [OpenTUI](https://github.com/anomalyco/opentui), with your chats, feed, goals, ideas, tasks, mail and files a keystroke away.
 - **Chat from the shell:** send a message and get the agent's reply back as JSON.
 - **Script it:** every command prints JSON, so it pipes into `jq`, cron jobs, and other AI agents.
-- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 258 gateway methods.
+- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 402 gateway methods.
 - **Agent-ready:** ships an agent skill so coding agents can drive your muse.ai agent for you.
 
 ## Agents driving agents
@@ -51,24 +52,78 @@ On a fresh Debian/Ubuntu (also Fedora, Arch, Alpine) the installer adds missing 
 
 Upgrade with `muse-cli update`. In a terminal it also checks the fork's main branch once a day and, when a newer version exists, prints that command on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
 
-Logging in is a separate one-time step. Chrome shares its cookies after you
-turn on remote debugging. Follow [Log in once](#log-in-once) before running
-any other command.
+Logging in is a separate one-time step. On a Mac it is one command, run after
+you have logged in at https://muse.ai/ in your browser. Follow
+[Log in once](#log-in-once) before running any other command.
 
 ## Log in once
 
-muse-cli borrows the login you already have in Chrome, saves those cookies
-to `~/.config/muse-cli/cookies.txt` (mode `600`, only your user can read it),
-and after that talks to muse.ai directly. Access tokens are fetched fresh
-on every command. When a command later says the cookies expired, repeat this
-section.
+muse-cli borrows the login you already have in your browser, saves those
+cookies to `~/.config/muse-cli/cookies.txt` (mode `600`, only your user can
+read it), and after that talks to muse.ai directly. Access tokens are reused
+for up to 15 minutes (`tokens.json`, mode `600`), so commands start fast. When a command later says the cookies expired, repeat
+this section.
 
+### Easiest, on any system: Firefox
+
+1. Log in at https://muse.ai/ in Firefox.
+2. Run:
+
+```bash
+muse-cli auth export
+muse-cli status
+```
+
+Firefox keeps cookies unencrypted, so nothing else is needed: no Node.js, no
+debugging port, no keychain prompt, and Firefox can stay open. Success looks
+like `saved 10 muse.ai cookies to ... (from firefox (abc123.default-release))`.
+Every Firefox profile is checked and the newest login wins. Container tabs and
+private windows are not read. Force this route with `--browser firefox`.
+
+### On a Mac (Chrome, Brave, Arc, Edge or Chromium)
+
+1. Log in at https://muse.ai/ in your browser.
+2. Run:
+
+```bash
+muse-cli auth export
+muse-cli status
+```
+
+macOS asks once whether `security` may use the browser's **Safe Storage** key
+(that key decrypts the browser's cookie file). Click **Allow**, or **Always
+Allow** to skip the prompt next time. No Node.js and no debugging port are
+needed, and the browser can be closed.
+
+Success looks like this (the count varies):
+
+```
+saved 9 muse.ai cookies to /Users/you/.config/muse-cli/cookies.txt (from chrome (Default))
+```
+
+It reads every profile of every supported browser and uses the one that is
+logged in to muse.ai. Pick one with `--browser chrome|brave|arc|edge|chromium`.
+Unreadable profiles are skipped if another profile has a usable login.
+Only cookies valid for `muse.ai` are exported, not subdomain-only cookies.
+Expired cookies are ignored, and an empty or expired `hatch_sess` never
+replaces your saved login. If the cookie database keeps changing during the
+read, close the browser and retry.
+If nothing is logged in, the command says so and leaves the cookies file on
+disk as it was. `muse-cli status` then prints JSON with your VM id, how many
+chats you have, the unread count, and your identity. That means install and
+login both worked.
+
+### Chrome on Linux or Windows, or Safari: agent-browser or by hand
+
+Direct reading of Chromium browsers is macOS-only (Windows Chrome uses
+app-bound encryption), and Safari is not supported. Without a Firefox login
+(or with `muse-cli auth export --browser agent-browser`) the login
+is read from a running Google Chrome through [agent-browser](https://github.com/vercel-labs/agent-browser).
 Do the steps in order. Each one checks itself before you continue.
 
-### 1. Install the cookie reader
+#### 1. Install the cookie reader
 
-`auth export` uses [agent-browser](https://github.com/vercel-labs/agent-browser)
-to read Chrome's cookies. That package comes from npm, so you need Node.js first.
+That package comes from npm, so you need Node.js first.
 
 ```bash
 node --version    # if this fails, install Node.js LTS from https://nodejs.org
@@ -83,7 +138,7 @@ errors with `EACCES`, pick one and use it from then on: configure an
 or run the install with the same rights you use for other global npm tools.
 Then check `command -v agent-browser` prints a path.
 
-### 2. Let Chrome share cookies
+#### 2. Let Chrome share cookies
 
 Open **Google Chrome**, the same profile you use for muse.ai. Paste this in
 the address bar:
@@ -103,26 +158,21 @@ Stay in this window. Starting a second Chrome with
 `--remote-debugging-port` opens a different profile, and that profile does
 not have your muse.ai login.
 
-### 3. Be logged in, on a muse.ai tab
+#### 3. Be logged in, on a muse.ai tab
 
 In that same Chrome window, open https://muse.ai/ and log in. Leave the tab
 open. The exporter reads whichever tab is active, so the muse.ai tab has to
 be the one in front when you run the next command.
 
-### 4. Save the login
+#### 4. Save the login
 
 ```bash
-muse-cli auth export
+muse-cli auth export --browser agent-browser
 ```
 
 Chrome may ask to allow the debugging connection. Click **Allow**. If the
-command already failed, run it again after you click Allow.
-
-Success looks like this (the count varies):
-
-```
-saved 12 muse.ai cookies to /home/you/.config/muse-cli/cookies.txt
-```
+command already failed, run it again after you click Allow. Then run
+`muse-cli status` to check the connection.
 
 The command prints the fix on the failure itself. These are the ones it
 recognizes:
@@ -133,16 +183,7 @@ recognizes:
 | No muse.ai tab | Step 3. Open https://muse.ai/ in that same window and leave the tab open. |
 | No `hatch_sess` | The tab is open and you are logged out. Log in, then export again. The cookies file already on disk is left as it was. |
 | `agent-browser` is not installed | Step 1. `node --version`, then `npm i -g agent-browser`, then a new terminal. |
-| Daemon already running | A previous attempt is stuck. `agent-browser close`, then `muse-cli auth export`. |
-
-### 5. Check the connection
-
-```bash
-muse-cli status
-```
-
-You get JSON with your VM id, how many chats you have, the unread count, and
-your identity. That means install and login both worked.
+| Daemon already running | A previous attempt is stuck. `agent-browser close`, then `muse-cli auth export --browser agent-browser`. |
 
 ### Copy cookies by hand
 
@@ -150,7 +191,7 @@ Use this when you don't have Node, or you don't want remote debugging on.
 
 1. In Chrome, open https://muse.ai/ and log in.
 2. Open DevTools (F12, or Ctrl+Shift+I) → **Application** → **Cookies** → `https://muse.ai`.
-3. Copy the cookies onto one line. `hatch_sess` has to be there. Separate cookies with `; ` (semicolon, space). A Netscape cookie jar (what curl writes) and a JSON object such as `{"hatch_sess": "..."}` also work.
+3. Copy the cookies onto one line. `hatch_sess` has to be there. Separate cookies with `; ` (semicolon, space). A Netscape cookie jar (what curl writes) and a JSON object such as `{"hatch_sess": "..."}` also work. From a cookie jar, muse-cli reads only the `muse.ai` rows.
 
 ```bash
 mkdir -p ~/.config/muse-cli
@@ -162,7 +203,10 @@ muse-cli status
 ## Usage
 
 ```bash
-muse-cli                                          # interactive chat (same as `muse-cli chat`)
+muse-cli                                          # full-screen app on a terminal with Bun, else the plain chat
+muse-cli tui                                      # the full-screen app (`--demo`: made-up data, no account)
+muse-cli chat                                     # plain line-by-line chat
+muse-cli auth export --browser auto               # import the browser login (Firefox anywhere, Chromium on macOS)
 muse-cli threads                                  # main chat + side chats
 muse-cli history --limit 5                        # recent messages
 muse-cli history --thread <session-id> --limit 5  # one side chat
@@ -182,14 +226,27 @@ muse-cli usage --json                             # same, as JSON (--raw: full s
 muse-cli files --limit 20                         # images/videos in recent messages
 muse-cli download <seq|message-id|sandbox://...> -o ./out   # save agent-made files
 muse-cli history --limit 3 --download ./out       # save files from these messages
-muse-cli send "make a cat video" --wait 300 --download ./out
+muse-cli send "make a cat video" --wait 300 --download ./out   # waits for the chat to go quiet (15 s), at most --wait
 muse-cli watch --thread <session-id>              # tail one side chat
 
+muse-cli unread                                   # unread counts
 muse-cli feed --limit 5
-muse-cli feed-react <unit-id> love
-muse-cli goals
-muse-cli ideas
+muse-cli feed-status                              # also: feed-prompt
+muse-cli feed-react <unit-id> love                # or like, dislike
+muse-cli goals                                    # one goal: muse-cli goal <id>
+muse-cli ideas                                    # one idea: muse-cli idea <id>
 muse-cli idea-exec <idea-id>                      # agent acts on the idea
+
+muse-cli tasks                                    # scheduled tasks (reminders, recurring jobs)
+muse-cli task-runs --job <task-id> --limit 5      # recent runs, all tasks without --job
+muse-cli task-run <task-id>                       # run a scheduled task now
+muse-cli voices --gender F --accent British       # voice catalog; also --search, --tone
+muse-cli voice                                    # the agent's current voice
+muse-cli email                                    # Muse Mail: mailbox + threads (--cursor for more)
+muse-cli email-thread <thread-id>                 # messages in a thread; also email-message <id>
+muse-cli email-attachment <message-id> 0 -o ./out # save attachment number 0
+muse-cli peers                                    # Trusted Network status and connected agents
+muse-cli export-data -o ./out                     # download all your agent's data as a ZIP
 
 muse-cli session-start --title "trip planning"    # new side chat
 muse-cli session-rename <id> "new title"
@@ -213,12 +270,46 @@ muse-cli fs mkdir data/new ; muse-cli fs mv a b [-f] ; muse-cli fs rm PATH [-r] 
 muse-cli raw <method> --body '{}'                 # escape hatch: any of 258 gateway methods
 ```
 
-The interactive chat prints plain text, one message per line, so it works well
+### The full-screen app
+
+![The muse-cli full-screen app in demo mode](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/tui.png)
+
+On a terminal, `muse-cli` opens a full-screen app built on
+[OpenTUI](https://github.com/anomalyco/opentui). It needs
+[Bun](https://bun.sh) 1.3.14 or later; `muse-cli tui` offers to install it.
+The first run copies the app to `~/.cache/muse-cli/tui` and installs its
+dependencies, which takes a few seconds once per release.
+
+- Replies stream in as they arrive, with Markdown, code blocks and file chips.
+  Press Enter on a file to save it to `~/Downloads/muse`.
+- Your chats sit on the left. `Tab` moves between them and the message box,
+  `Ctrl+N` starts a side chat.
+- `Ctrl+K` jumps to any chat, space or action. `Alt+1` to `Alt+7` open Chat,
+  Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
+  every shortcut.
+- `Ctrl+C` clears the message box, and quits when it is empty.
+
+`muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
+Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.
+Without Bun, or when stdin or stdout is not a terminal, `muse-cli` opens the
+plain chat. Problems are logged to `~/.config/muse-cli/tui.log`.
+
+### The plain chat
+
+`muse-cli chat` prints plain text, one message per line, so it works well
 with screen readers. It resumes the conversation you used last; type `/help`
 inside it for `/chats`, `/open N`, `/main`, `/new`, `/history`, and `/login`.
+Any command above can also be run with a leading slash (`/status`, `/goals`,
+`/files`, etc.) with `<TAB>` auto-completion.
 
 Every other command prints JSON. Your VM is auto-discovered from your session, and a
 random device id is generated on first run.
+
+Some features are rolled out per account. When yours does not have one, the
+command exits with a gateway error that names it, for example
+`email_not_enabled` for Muse Mail. `peers` reports when the Trusted Network is
+turned off instead of failing. `export-data` streams the ZIP to disk (the
+server picks the file name), so a large agent does not need the memory.
 
 Pipe it into other tools:
 
@@ -360,6 +451,9 @@ found during reverse engineering.
 | [skills/muse-cli/SKILL.md](https://github.com/thoitiettxl-cyber/muse-cli/blob/main/skills/muse-cli/SKILL.md) | Agent skill: install check, auth setup, command reference |
 | [docs/PROTOCOL.md](https://github.com/thoitiettxl-cyber/muse-cli/blob/main/docs/PROTOCOL.md) | Gateway protocol reference: auth chain, Noise transport, framing, method quirks |
 | [routes.json](https://github.com/thoitiettxl-cyber/muse-cli/blob/main/src/muse_cli/routes.json) | All 258 gateway methods with paths and services |
+| [skills/muse-cli/SKILL.md](https://github.com/nikships/muse-cli/blob/main/skills/muse-cli/SKILL.md) | Agent skill: install check, auth setup, command reference |
+| [docs/PROTOCOL.md](https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md) | Gateway protocol reference: auth chain, Noise transport, framing, method quirks |
+| [routes.json](https://github.com/nikships/muse-cli/blob/main/src/muse_cli/routes.json) | All 402 gateway methods with paths and services |
 | `muse-cli raw --help` | Escape hatch for calling any gateway method directly |
 
 ## Development
@@ -369,23 +463,41 @@ git clone https://github.com/thoitiettxl-cyber/muse-cli.git
 cd muse-cli
 uv run muse-cli --help
 uv run python -m unittest discover -s tests   # unit tests (no network)
+cd src/muse_cli/tui && bun install && bun test && bunx tsc --noEmit   # app tests
+MUSE_CLI_TUI_DIR=$PWD uv run muse-cli tui --demo   # run the app from the checkout
 ```
 
 ```
 muse-cli/
-assets/              README artwork (generated with Muse Image)
+assets/              README artwork (generated with Muse Image) and app screenshots
 docs/PROTOCOL.md     protocol reference for re-derivation
+docs/TUI.md          the full-screen app and its bridge protocol
+scripts/             release version bump (used by CI), route table extractor
+site/                landing page (Firebase Hosting)
 skills/muse-cli/     agent skill
 src/muse_cli/
   cli.py             argument parsing and all commands
+  chat.py            plain interactive chat (`muse-cli chat`)
+  tui.py             launches the full-screen app (finds Bun, caches the app)
+  tui/               the full-screen app: TypeScript on OpenTUI and Bun
+  bridge.py          JSON-lines bridge the app talks to muse.ai through
+  demo.py            made-up data for `muse-cli tui --demo`
+  browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   conn.py            shared warm connection: heartbeat, reconnect, retries
   routes.json        258 gateway methods extracted from the web client
+  update.py          daily update notice and `muse-cli update`
+  skill.py           installs and refreshes the bundled agent skill
+  routes.json        402 gateway methods extracted from the web client
   desc0.bin          protobuf descriptors for the wire framing
   desc1.bin
+tests/               unit tests (no network)
 install.sh           CLI + skill installer
 pyproject.toml
 ```
+
+See [AGENTS.md](https://github.com/nikships/muse-cli/blob/main/AGENTS.md) for
+release flow and contributor notes. Merging to `main` publishes a release.
 
 ## Setup notes
 

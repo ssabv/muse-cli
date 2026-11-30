@@ -5,10 +5,18 @@ reader. Picks up the conversation you used last. Type /help for commands.
 """
 import json
 import os
+import shlex
 import time
+# Enable GNU readline / libedit for line editing, history, and proper
+# CJK/wide-character deletion (wcwidth). It is a standard library C extension,
+# but unavailable on native Windows or stripped/minimal Python installations.
+try:
+    import readline
+except ImportError:
+    readline = None
 
 from . import cli
-from .cli import cmd_auth_export, connect, fmt_event, load_config
+from .cli import build_parser, cmd_auth_export, connect, fmt_event, load_config, start_session
 from .gateway import AuthError, GatewayError
 from .wait import is_self_referential
 
@@ -22,7 +30,8 @@ HELP = """Commands:
   /main           switch to your main chat
   /new [title]    start a new conversation
   /history [N]    read the last N messages here (default 10)
-  /login          save your muse.ai login from Chrome again (same as `{auth_export}`)
+  /login          refresh your muse.ai login from your browser (same as `{auth_export}`)
+  /<command>      run any muse-cli command (/status, /goals, /ideas, /files, etc.)
   /exit           quit (Ctrl+C works too)"""
 
 
@@ -43,12 +52,44 @@ def save_state(st):
     json.dump(st, open(state_file(), "w"), indent=2)
 
 
+def is_not_found(err):
+    """True if a GatewayError indicates a missing or deleted session."""
+    return isinstance(err, GatewayError) and (
+        err.status == 404 or "not_found" in str(err) or "session not found" in str(err)
+    )
+
+
 class Chat:
     def __init__(self):
         self.cfg = load_config()
         self.st = load_state()
         self.gw = connect(self.cfg)
         self.listing = []
+        self.parser = build_parser()
+        if readline is not None:
+            sub_actions = [a for a in self.parser._actions if a.dest == "cmd"]
+            choices = [k for k in sub_actions[0].choices if k != "chat"] if sub_actions else []
+            repl_cmds = ["chats", "open", "main", "new", "history", "login", "help", "exit", "quit"]
+            all_cmds = sorted(set(f"/{c}" for c in repl_cmds + choices))
+
+            def complete(text, state):
+                line = (readline.get_line_buffer().lstrip() if hasattr(readline, "get_line_buffer") else "") or text
+                if " " not in line and line.startswith("/"):
+                    matches = [c for c in all_cmds if c.startswith(text)]
+                    return matches[state] if state < len(matches) else None
+                return None
+
+            self.complete = complete
+            try:
+                delims = readline.get_completer_delims().replace("/", "").replace("-", "")
+                readline.set_completer_delims(delims)
+            except Exception:
+                pass
+            readline.set_completer(complete)
+            if "libedit" in (readline.__doc__ or ""):
+                readline.parse_and_bind("bind ^I rl_complete")
+            else:
+                readline.parse_and_bind("tab: complete")
 
     def scope(self):
         return {"session_id": self.st["session_id"]} if self.st["session_id"] else {}
@@ -67,7 +108,14 @@ class Chat:
         return out
 
     def show_history(self, n=10):
-        msgs = self.messages(n * 3)[-n:]
+        try:
+            msgs = self.messages(n * 3)[-n:]
+        except GatewayError as e:
+            if is_not_found(e) and self.st.get("session_id"):
+                print(f"Chat '{self.st.get('title')}' was deleted. Switching to main chat.")
+                self.switch(None, "main chat")
+                return
+            raise
         if not msgs:
             print("No messages here yet.")
         for who, text in msgs:
@@ -93,10 +141,17 @@ class Chat:
         return found
 
     def send(self, text):
-        seen = self.last_seq()
-        body = {"items": [{"type": "text", "text": text}],
-                "node_id": self.cfg["node_id"], "capabilities": {}, **self.scope()}
-        self.gw._open("chat.stream", body=body)
+        try:
+            seen = self.last_seq()
+            body = {"items": [{"type": "text", "text": text}],
+                    "node_id": self.cfg["node_id"], "capabilities": {}, **self.scope()}
+            cli.open_chat_stream(self.gw, body)
+        except GatewayError as e:
+            if is_not_found(e) and self.st.get("session_id"):
+                print(f"Chat '{self.st.get('title')}' was deleted. Switching to main chat.")
+                self.switch(None, "main chat")
+                return
+            raise
         print("Muse is thinking...")
         deadline, got_any = time.time() + WAIT, False
         while time.time() < deadline:
@@ -147,16 +202,46 @@ class Chat:
             print("No conversation with that number. Type /chats to see them.")
 
     def new_chat(self, title):
-        params = {"origin": "fresh", "lifecycle": "persistent"}
-        if title:
-            params["title"] = title
-        d = self.gw.call_json("session.start",
-                              body={"method": "/api/session/start", "params": params})
+        d = start_session(self.gw, title)
         self.switch(d.get("session_id") or d.get("id"), title or "new conversation")
 
     def reconnect(self):
         self.gw.close()
         self.gw = connect(self.cfg)
+
+    def run_cli(self, line):
+        try:
+            tokens = shlex.split(line.lstrip("/"))
+        except ValueError as e:
+            print(f"Error parsing command: {e}")
+            return True
+        if not tokens:
+            return False
+        if tokens[0] in ("chat", "exit", "quit"):
+            if tokens[0] == "chat":
+                print("Already in chat.")
+                return True
+            return False
+
+        sub_actions = [a for a in self.parser._actions if a.dest == "cmd"]
+        choices = sub_actions[0].choices if sub_actions else {}
+        if tokens[0] not in choices:
+            return False
+
+        try:
+            args = self.parser.parse_args(tokens)
+        except SystemExit:
+            return True
+
+        if getattr(args, "fn", None):
+            if hasattr(args, "thread") and args.thread is None and self.st.get("session_id"):
+                args.thread = self.st["session_id"]
+            try:
+                args.fn(args)
+            except (SystemExit, KeyboardInterrupt):
+                print()  # command stopped or exited; stay in the chat
+            return True
+        return False
 
     def handle(self, line):
         cmd, _, arg = line.partition(" ")
@@ -171,12 +256,14 @@ class Chat:
             self.switch(None, "main chat")
         elif cmd == "/new":
             self.new_chat(arg)
-        elif cmd == "/history":
+        elif cmd == "/history" and (not arg or arg.isdigit()):
             self.show_history(int(arg) if arg.isdigit() else 10)
         elif cmd == "/login":
             if login():
                 self.reconnect()
                 print("Signed in.")
+        elif self.run_cli(line):
+            pass
         else:
             print("Unknown command. Type /help.")
 
@@ -201,9 +288,23 @@ def start():
 
 
 def cmd_chat(_args):
+    if readline is not None:
+        try:
+            readline.read_history_file(os.path.join(cli.CONFIG_DIR, "chat_history"))
+        except OSError:
+            pass
     chat = start()
     print(f"Muse chat, in: {chat.st['title']}. Type /help for commands, /exit to quit.")
-    chat.show_history(3)
+    try:
+        chat.show_history(3)
+    except GatewayError as e:
+        if is_not_found(e) and chat.st.get("session_id"):
+            print(f"Chat '{chat.st.get('title')}' was deleted. Switching to main chat.")
+            chat.switch(None, "main chat")
+        else:
+            print(f"(Could not load history: {e})")
+    except Exception as e:
+        print(f"(Could not load history: {e})")
     try:
         while True:
             try:
@@ -218,6 +319,12 @@ def cmd_chat(_args):
                 chat.handle(line) if line.startswith("/") else chat.send(line)
             except AuthError:
                 print("Your login expired. Type /login to sign in again.")
+            except GatewayError as e:
+                if is_not_found(e) and chat.st.get("session_id"):
+                    print(f"Chat '{chat.st.get('title')}' was deleted. Switching to main chat.")
+                    chat.switch(None, "main chat")
+                else:
+                    print(f"Gateway error: {e}")
             except Exception as e:  # dropped connection: reconnect so the next try works
                 print(f"Connection problem ({e}). Reconnected; please try again.")
                 try:
@@ -227,5 +334,12 @@ def cmd_chat(_args):
     except KeyboardInterrupt:
         pass
     finally:
+        if readline is not None:
+            try:
+                cli.ensure_config_dir()
+                readline.set_history_length(1000)
+                readline.write_history_file(os.path.join(cli.CONFIG_DIR, "chat_history"))
+            except OSError:
+                pass
         chat.gw.close()
     print("\nBye.")

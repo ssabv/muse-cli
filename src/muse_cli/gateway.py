@@ -46,7 +46,8 @@ ApplicationRequest = _msg("hatch.noise.ApplicationRequest")
 with open(os.path.join(_HERE, "routes.json")) as fh:
     ROUTES = {e["method"]: e for e in json.load(fh)}
 
-SERVICE_IDS = {"daemon": 0, "sentinel": 1, "vault": 2, "authd": 3}
+SERVICE_IDS = {"daemon": 0, "sentinel": 1, "vault": 2, "authd": 3, "ssh_access": 4, "yolk": 5}
+DEFAULT_TIMEOUT = 30
 
 
 class AuthError(RuntimeError):
@@ -168,33 +169,41 @@ def fetch_hatch_token(cookies, access_token, vm_id):
 
 
 def load_cookies(path):
-    """Accept a curl-style 'a=b; c=d' file or {"cookies": {...}} JSON."""
-    raw = open(path).read().strip()
+    """Accept an 'a=b; c=d' line, {"cookies": {...}} JSON, or a Netscape cookie jar."""
+    with open(path) as fh:
+        text = fh.read()
+    raw = text.strip()
     if raw.startswith("{"):
         try:
             d = json.loads(raw)
             if isinstance(d, dict) and "cookies" in d and isinstance(d["cookies"], dict):
                 return "; ".join(f"{k}={v}" for k, v in d["cookies"].items())
-            return "; ".join(f"{k}={v}" for k, v in d.items())
+            if isinstance(d, dict):
+                return "; ".join(f"{k}={v}" for k, v in d.items())
         except json.JSONDecodeError:
             pass
-    if "hatch_sess=" in raw or "datr=" in raw:
+    # Netscape cookie-jar format (checked before 'k=v' substring heuristics so
+    # a cookie value containing e.g. base64 'datr=' cannot misclassify a jar).
+    parts, jar_rows = [], False
+    for line in text.splitlines():
+        # curl marks HttpOnly cookies, hatch_sess among them, with this prefix.
+        line = line.removeprefix("#HttpOnly_")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) >= 7:
+            jar_rows = True
+            if cols[0].lower() in ("muse.ai", ".muse.ai"):
+                parts.append(f"{cols[5]}={cols[6]}")
+    if parts:
+        return "; ".join(parts)
+    if not jar_rows and ("hatch_sess=" in raw or "datr=" in raw):
         for line in raw.splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line and ";" in line:
                 return line
         return " ".join(raw.split())
-    # Netscape cookie-jar format
-    parts = []
-    for line in raw.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        cols = line.split("\t")
-        if len(cols) >= 7:
-            parts.append(f"{cols[5]}={cols[6]}")
-    if not parts:
-        raise AuthError(f"could not parse cookies file {path}")
-    return "; ".join(parts)
+    raise AuthError(f"could not parse cookies file {path}")
 
 
 def fetch_session_info(cookies):
@@ -603,9 +612,13 @@ class Gateway:
         for k, v in (path_params or {}).items():
             path = path.replace("{" + k + "}", urllib.parse.quote(str(v), safe=""))
         if query:
-            qs = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+            # Lists become repeated keys (gender=F&gender=M), which is what
+            # filter params such as voice.catalog's expect.
+            qs = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None}, doseq=True)
             if qs:
                 path = path + ("&" if "?" in path else "?") + qs
+        if route.get("requestBody") == "empty":
+            body = None
         raw = b"" if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
         req = ApplicationRequest(verb=route["http"], path=path, body=raw, end_body=True)
         h = req.headers.add()
@@ -661,12 +674,28 @@ class Gateway:
         return sf
 
     # -- unary request/response --------------------------------------------
-    def request(self, method, path_params=None, body=None, query=None, timeout=30, route=None):
+    def _exchange(self, method, path_params, body, query, timeout, route, sink):
+        """Send one request; feed 2xx body bytes to sink(bytes). Returns headers.
+
+        An error status buffers its body instead, so it can be reported.
+        timeout=None uses the route's own requestTimeoutMs from the web client.
+        """
         route = route or ROUTES[method]
+        if timeout is None:
+            timeout = route.get("requestTimeoutMs", DEFAULT_TIMEOUT * 1000) / 1000
         if route["http"] == "GET" and body is not None and query is None:
             query, body = body, None
         sid = self._open(method, path_params, body, query, route=route)
-        status, chunks, deadline = None, [], time.monotonic() + timeout
+        status, headers, error_body = None, {}, bytearray()
+        deadline = time.monotonic() + timeout
+
+        def feed(data):
+            if 200 <= status < 300:
+                if data:
+                    sink(data)
+            else:
+                error_body.extend(data[:500 - len(error_body)])
+
         ended = False
         try:
             while True:
@@ -680,13 +709,13 @@ class Gateway:
                 kind = sf.WhichOneof("kind")
                 if kind == "response":
                     status = sf.response.status
-                    if sf.response.body:
-                        chunks.append(bytes(sf.response.body))
+                    headers = {header.key.lower(): header.value for header in sf.response.headers}
+                    feed(bytes(sf.response.body))
                     if sf.response.end_body:
                         ended = True
                         break
-                elif kind == "body_chunk":
-                    chunks.append(bytes(sf.body_chunk.data))
+                elif kind == "body_chunk" and status is not None:
+                    feed(bytes(sf.body_chunk.data))
                     if sf.body_chunk.end_body:
                         ended = True
                         break
@@ -700,10 +729,29 @@ class Gateway:
                 self._cancel(sid, SERVICE_IDS.get(route.get("service", "daemon"), 0))
         if status is None:
             raise TimeoutError(f"no response for {method}")
-        payload = b"".join(chunks)
         if status < 200 or status >= 300:
-            raise GatewayError(status, payload[:500].decode("utf-8", "replace"))
-        return payload
+            raise GatewayError(status, error_body.decode("utf-8", "replace"))
+        if not ended:
+            raise TimeoutError(f"{method} response did not finish within {timeout:.0f}s")
+        return headers
+
+    def request(self, method, path_params=None, body=None, query=None, timeout=DEFAULT_TIMEOUT,
+                route=None):
+        chunks = []
+        self._exchange(method, path_params, body, query, timeout, route, chunks.append)
+        return b"".join(chunks)
+
+    def request_to(self, fh, method, path_params=None, body=None, query=None, timeout=None,
+                   route=None, on_progress=None):
+        """Stream a (binary) response body into file object fh; return its headers."""
+        written = [0]
+
+        def sink(data):
+            fh.write(data)
+            written[0] += len(data)
+            if on_progress:
+                on_progress(written[0])
+        return self._exchange(method, path_params, body, query, timeout, route, sink)
 
     def ping(self, timeout=10):
         """The web app's heartbeat (connection.ping every 30 s). presence

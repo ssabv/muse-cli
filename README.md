@@ -36,7 +36,7 @@ and `muse-cli goals`, then reports back.
 ## Quick Start
 
 ```bash
-uv tool install git+https://github.com/thoitiettxl-cyber/muse-cli.git   # or: pipx install git+https://github.com/thoitiettxl-cyber/muse-cli.git
+uv tool install git+https://github.com/ssabv/muse-cli.git@zh-cn   # or: pipx install git+https://github.com/ssabv/muse-cli.git@zh-cn
 ```
 
 The command is `muse-cli`. The name `muse` belongs to Muse Code on many machines.
@@ -45,10 +45,10 @@ Want the agent skill too? The installer sets up the CLI and copies the skill
 to `~/.agents/skills/muse-cli`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash
 ```
 
-On a fresh Debian/Ubuntu (also Fedora, Arch, Alpine) the installer adds missing `curl`, `git` and CA certificates with the system package manager (via `sudo` when not root), installs `uv`, and puts `muse-cli` on your PATH for new terminals. No curl yet? Use `wget -qO- https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main/install.sh | bash`.
+On a fresh Debian/Ubuntu (also Fedora, Arch, Alpine) the installer adds missing `curl`, `git` and CA certificates with the system package manager (via `sudo` when not root), installs `uv`, and puts `muse-cli` on your PATH for new terminals. No curl yet? Use `wget -qO- https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash`.
 
 Upgrade with `muse-cli update`. In a terminal it also checks the fork's main branch once a day and, when a newer version exists, prints that command on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
 
@@ -459,7 +459,7 @@ found during reverse engineering.
 ## Development
 
 ```bash
-git clone https://github.com/thoitiettxl-cyber/muse-cli.git
+git clone -b zh-cn https://github.com/ssabv/muse-cli.git
 cd muse-cli
 uv run muse-cli --help
 uv run python -m unittest discover -s tests   # unit tests (no network)

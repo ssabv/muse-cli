@@ -1,8 +1,6 @@
-"""Tell an interactive user when a newer muse-cli is on the fork's main.
+"""Tell an interactive user when a newer muse-cli is on the Telegram branch.
 
-This build tracks only the fork at github.com/thoitiettxl-cyber/muse-cli,
-never PyPI or upstream. The check reads `__version__` from the fork's main
-branch over an unauthenticated raw fetch.
+The check reads the Telegram branch's version over an unauthenticated raw fetch.
 
 Same shape as `gh` and `uv`: look at most once a day, never on a pipe or in
 CI, never fail the command, and print the upgrade command instead of
@@ -26,22 +24,20 @@ from .skill import skill_path
 CHECK_INTERVAL = 24 * 60 * 60
 FAIL_BACKOFF = 60 * 60
 STATE_FILE = os.path.expanduser("~/.config/muse-cli/update.json")
-FORK = "thoitiettxl-cyber/muse-cli"
+FORK = "ssabv/muse-cli"
+BRANCH = "zh-cn"
 REPO_URL = f"https://github.com/{FORK}.git"
-INSTALL_SPEC = f"git+{REPO_URL}"
-VERSION_URL = f"https://raw.githubusercontent.com/{FORK}/main/src/muse_cli/__init__.py"
+INSTALL_SPEC = f"git+{REPO_URL}@{BRANCH}"
+VERSION_URL = f"https://raw.githubusercontent.com/{FORK}/{BRANCH}/src/muse_cli/__init__.py"
 _VERSION_RE = re.compile(r"""^__version__\s*=\s*["']([^"']+)["']""", re.M)
 
 
 def version_key(value):
-    """Stable x.y.z as a tuple. Pre-releases and junk compare as absent."""
-    text = str(value).strip().lstrip("v").split("+", 1)[0]
-    if not text or any(c.isalpha() for c in text):
-        return None
-    try:
-        return tuple(int(part) for part in text.split("."))
-    except ValueError:
-        return None
+    """Order stable releases and the revisions of the Telegram branch."""
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:\+zh\.(\d+))?", str(value).strip())
+    if match:
+        return tuple(int(part or 0) for part in match.groups())
+    return None
 
 
 def is_newer(latest, current):

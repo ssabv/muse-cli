@@ -11,12 +11,17 @@ from muse_cli import update
 
 class SourceUrlTest(unittest.TestCase):
     def test_tracks_fork_not_pypi(self):
-        self.assertIn("thoitiettxl-cyber/muse-cli", update.VERSION_URL)
+        self.assertIn("ssabv/muse-cli/zh-cn/", update.VERSION_URL)
         self.assertEqual(update.INSTALL_SPEC,
-                         "git+https://github.com/thoitiettxl-cyber/muse-cli.git")
+                         "git+https://github.com/ssabv/muse-cli.git@zh-cn")
         self.assertFalse(hasattr(update, "PYPI_URL"))
         self.assertNotIn("pypi", update.VERSION_URL)
         self.assertNotIn("nikships", update.VERSION_URL + update.REPO_URL)
+
+    def test_telegram_revision_order(self):
+        self.assertTrue(update.is_newer("0.6.1+zh.10", "0.6.1+zh.2"))
+        self.assertTrue(update.is_newer("0.6.1+zh.1", "0.6.1"))
+        self.assertFalse(update.is_newer("0.6.1", "0.6.1+zh.1"))
 
     def test_parse_version(self):
         self.assertEqual(update.parse_version('"""doc"""\n\n__version__ = "0.4.1"\n'), "0.4.1")

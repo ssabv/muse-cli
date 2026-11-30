@@ -9,7 +9,7 @@ Assume a bare machine: only this skill is present. No repo clone, no
 dependencies, no auth. Work top to bottom; stop at the first step that
 fails and report it.
 
-The `muse-cli` package (from the fork github.com/thoitiettxl-cyber/muse-cli,
+The `muse-cli` package (from the zh-cn branch of github.com/ssabv/muse-cli,
 not PyPI) talks to the muse.ai personal gateway
 directly. No browser needed after the one-time cookie export. Every command
 prints JSON except the interactive ones: `muse-cli` with no arguments (the
@@ -19,15 +19,15 @@ full-screen app on a terminal, else the plain chat), `muse-cli tui` and
 ## 1. Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash
 ```
 
 This installs the CLI from the fork with
-`uv tool install git+https://github.com/thoitiettxl-cyber/muse-cli.git` (its
+`uv tool install git+https://github.com/ssabv/muse-cli.git@zh-cn` (its
 own isolated environment) and this skill (to `~/.agents/skills/muse-cli`; on a
 Grok Bot box to `/home/box/skill-assets/muse-cli`; `MUSE_CLI_SKILLS`
 overrides). CLI only? Use that same `uv tool install git+...` line, or
-`pipx install git+https://github.com/thoitiettxl-cyber/muse-cli.git`. Never
+`pipx install git+https://github.com/ssabv/muse-cli.git@zh-cn`. Never
 install `muse-cli` from PyPI: it lacks the fork's fixes. The command is `muse-cli` (`muse` clashes
 with Muse Code, don't use it). Verify before continuing:
 

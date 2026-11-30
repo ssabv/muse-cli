@@ -14,9 +14,9 @@
 - `pyproject.toml` holds all packaging metadata (hatchling). The version is
   read from `__version__` in `src/muse_cli/__init__.py`; that is the only
   place it lives.
-- Fork-only: this repo is github.com/thoitiettxl-cyber/muse-cli. Never install
-  from, publish to, or point anything at PyPI or upstream nikships/muse-cli
-  (they lack the fork's fixes). Installs come from `git+` the fork's `main`.
+- Maintain the Telegram integration on `ssabv/muse-cli:zh-cn`. `nikships/muse-cli:main`
+  is the upstream for merges, and `thoitiettxl-cyber/muse-cli` supplied the original bot.
+  Install the `zh-cn` branch explicitly.
 - Profiles: `--profile NAME` / `MUSE_CLI_PROFILE`. `default` is
   `~/.config/muse-cli/` and must never move; named profiles are
   `~/.config/muse-cli/profiles/NAME/`. Code reads `cli.CONFIG_DIR`,
@@ -138,10 +138,10 @@ Muse offers (Always allow, or Allow once, and Deny).
 
 ## Cutting a release
 
-There is no PyPI and no CI. A release is a version bump on the fork's `main`;
-`install.sh` and `muse-cli update` install `git+https://github.com/thoitiettxl-cyber/muse-cli.git`
-(main), and the daily update notice compares the installed version with
-`__version__` in `src/muse_cli/__init__.py` on main. When asked to "cut a
+There is no PyPI and no CI. A release is a version bump on the `zh-cn` branch;
+`install.sh` and `muse-cli update` install `git+https://github.com/ssabv/muse-cli.git@zh-cn`
+on `zh-cn`, and the daily update notice compares the installed version with
+`__version__` in `src/muse_cli/__init__.py` on `zh-cn`. When asked to "cut a
 release", "publish a new version", or similar, follow these steps in order.
 Stop and report if any step fails.
 
@@ -151,12 +151,12 @@ Stop and report if any step fails.
    confirm it with them. Check it is unused:
 
    ```bash
-   git fetch --tags origin
+   git fetch --tags github
    git tag -l 'v*'
    ```
 
-2. **Check the working tree.** Be on `main`, up to date with `origin/main`
-   (`thoitiettxl-cyber/muse-cli`), with no uncommitted changes
+2. **Check the working tree.** Be on `zh-cn`, up to date with `github/zh-cn`
+   (`ssabv/muse-cli`), with no uncommitted changes
    (`git status -sb`). Git author identity must already be configured; never
    set it yourself.
 
@@ -174,27 +174,27 @@ Stop and report if any step fails.
    rm -rf /tmp/muse-release
    ```
 
-5. **Commit and push the bump to the fork's main.** This is the release:
-   installs and `muse-cli update` pick it up from main.
+5. **Commit and push the bump to zh-cn.** This is the release:
+   installs and `muse-cli update` pick it up from zh-cn.
 
    ```bash
    git commit -am "chore(release): bump version to X.Y.Z"
-   git push origin main
+   git push github zh-cn
    ```
 
 6. **Optional: tag and create a GitHub release** on the fork:
 
    ```bash
    git tag -a vX.Y.Z -m "muse-cli X.Y.Z"
-   git push origin vX.Y.Z
-   gh release create vX.Y.Z -R thoitiettxl-cyber/muse-cli --title "muse-cli X.Y.Z" --generate-notes
+   git push github vX.Y.Z
+   gh release create vX.Y.Z -R ssabv/muse-cli --target zh-cn --title "muse-cli X.Y.Z" --generate-notes
    ```
 
 7. **Verify it is live:**
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main/src/muse_cli/__init__.py | grep __version__
-   uv tool run --from git+https://github.com/thoitiettxl-cyber/muse-cli.git muse-cli --version
+   curl -fsSL https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/src/muse_cli/__init__.py | grep __version__
+   uv tool run --from git+https://github.com/ssabv/muse-cli.git@zh-cn muse-cli --version
    ```
 
    raw.githubusercontent.com can cache for a few minutes; retry before
@@ -202,11 +202,11 @@ Stop and report if any step fails.
 
 ### If something goes wrong
 
-- **Bad version pushed to main:** fix forward with a new patch version; don't
-  force-push `main`.
+- **Bad version pushed to zh-cn:** fix forward with a new patch version; don't
+  force-push `zh-cn`.
 - **Wrong tag:** ask the user before deleting and re-pushing it
-  (`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`, and
-  `gh release delete vX.Y.Z -R thoitiettxl-cyber/muse-cli` if a release exists).
+  (`git tag -d vX.Y.Z && git push github :refs/tags/vX.Y.Z`, and
+  `gh release delete vX.Y.Z -R ssabv/muse-cli` if a release exists).
 
 ### Don't
 

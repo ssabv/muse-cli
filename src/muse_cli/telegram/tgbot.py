@@ -28,6 +28,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +37,7 @@ from contextlib import contextmanager
 from .. import __version__
 from . import backend
 from ..conn import Muse as _SharedMuse, SharedConn, _safe_to_repeat  # noqa: F401 (re-exported)
-from ..gateway import AuthError, GatewayError
+from ..gateway import AuthError, GatewayError, load_cookies
 from .tgapi import (CHUNK, UPLOAD_LIMIT, TelegramAPI, TelegramError, button, doc_name, esc,
                     file_kind, keyboard, md_to_html, needs_document, split_text)
 from ..wait import (FOREVER, choose_auto_decision, describe_approval, event_name,
@@ -90,6 +91,7 @@ COMMANDS = [
     ("delete", "删除当前分支聊天（需确认）"),
     ("profile", "查看或切换配置"),
     ("wake", "唤醒虚拟机"),
+    ("cancel", "取消本次登录"),
     ("login", "更新 muse.ai 登录 Cookie（仅所有者）"),
     ("update", "更新 muse-cli 并重启（仅所有者）"),
     ("raw", "直接调用网关 · /raw <方法> [JSON]（仅所有者）"),
@@ -115,7 +117,7 @@ HELP = """<b>Telegram 上的 Muse</b>
 /fs find &lt;名称&gt; · /fs stat &lt;路径&gt; · /fs mkdir &lt;路径&gt; · /fs mv &lt;源路径&gt; &lt;目标路径&gt; · /fs rm [-r] &lt;路径&gt;
 
 <b>管理</b>
-/profile 切换配置 · /login 更新登录 Cookie · /update 更新并重启 · /raw &lt;方法&gt; [JSON] 直接调用网关"""
+/profile 切换配置 · /login 更新登录 Cookie · /cancel 取消登录 · /update 更新并重启 · /raw &lt;方法&gt; [JSON] 直接调用网关"""
 
 
 # -- files ------------------------------------------------------------------------
@@ -184,6 +186,11 @@ def fmt_secs(s):
     return f"{s // 3600}h {s % 3600 // 60:02d}m"
 
 
+def looks_like_login(text):
+    """Recognize cookie headers, JSON exports and Netscape rows, not conversational mentions."""
+    return bool(re.search(r'(?:^|;)[ \t]*hatch_sess=|^[^\n]*\thatch_sess\t|"hatch_sess"\s*:', text, re.M))
+
+
 def option_label(o):
     if isinstance(o, dict):
         return str(o.get("label") or o.get("text") or o.get("title") or o.get("value") or "")
@@ -197,7 +204,7 @@ def option_value(o):
 
 
 _OPT_RE = re.compile(r"^\s*(?:\(?\d{1,2}[.)]|\(?[A-Ha-h][.)]|[-•*])\s+(.{1,80}?)\s*$")
-GENERIC_ANSWERS = [("👍 Yes", "Yes"), ("👎 No", "No"), ("▶️ Go ahead", "Go ahead")]
+GENERIC_ANSWERS = [("👍 是", "是"), ("👎 否", "否"), ("▶️ 继续", "继续")]
 
 
 def question_options(res):
@@ -215,7 +222,7 @@ def question_options(res):
         m = _OPT_RE.match(ln)
         if m:
             found.append(re.sub(r"[*_`]", "", m.group(1)).strip())
-        elif found and not ln.strip().endswith("?"):
+        elif found and not ln.strip().endswith(("?", "？")):
             found = []  # options must be the last block (before a closing question)
     if 2 <= len(found) <= 8:
         return [(f, f) for f in found]
@@ -232,27 +239,40 @@ def watch_line(ev):
     p = _payload(ev)
     if name == "delta.tool_start":
         detail = p.get("display_text") or p.get("summary") or p.get("activity_text") or ""
-        return f"🔧 {_tool_name(p) or 'tool'}" + (f": {str(detail)[:120]}" if detail else "")
+        return f"🔧 {_tool_name(p) or '工具'}" + (f": {str(detail)[:120]}" if detail else "")
     if name == "agent.status":
         if p.get("activity_code") == "online":
-            return "⏳ Muse is wrapping up…"     # idle; the turn end is being confirmed
+            return "⏳ Muse 正在收尾…"     # idle; the turn end is being confirmed
         t = p.get("activity_text") or p.get("status_text") or p.get("text")
         return f"⏳ {_activity(t)[:160]}" if t else None
     if name == "task.status":
         if p.get("root_agent_id") and p.get("agent_id") and p["agent_id"] != p["root_agent_id"]:
-            return f"   ↳ subagent {p.get('status')}"
-        return f"📋 task {p.get('status')}" if p.get("status") else None
+            return f"   ↳ 子代理：{status_label(p.get('status'))}"
+        return f"📋 任务：{status_label(p.get('status'))}" if p.get("status") else None
     if name == "delta.message_done":
-        return "💬 message done"
+        return "💬 消息已完成"
     if name.startswith("approvals") and (p.get("pending_approvals") or p.get("pending")):
-        return "🔐 approval pending"
+        return "🔐 等待审批"
     return None
+
+
+_STATUS_LABELS = {
+    "running": "运行中", "pending": "等待中", "queued": "已排队", "completed": "已完成",
+    "failed": "失败", "interrupted": "已中断", "cancelled": "已取消", "canceled": "已取消",
+    "idle": "空闲", "paused": "已暂停", "active": "进行中", "done": "已完成",
+}
+
+
+def status_label(value):
+    return _STATUS_LABELS.get(value, value or "未知")
 
 
 def _activity(t):
     """Muse says "is working" / "is responding" about itself: name the subject."""
     t = str(t).strip()
-    return "Muse " + t if t.startswith(("is ", "was ")) else t
+    known = {"is working": "Muse 正在处理", "is responding": "Muse 正在回复",
+             "Updating plan": "正在更新计划", "Creating image": "正在生成图片"}
+    return known.get(t, "Muse " + t if t.startswith(("is ", "was ")) else t)
 
 
 def status_from_event(ev):
@@ -260,7 +280,7 @@ def status_from_event(ev):
     p = _payload(ev)
     if name == "delta.tool_start":
         tool = _tool_name(p)
-        return f"🔧 {tool}" if tool else "🔧 using a tool"
+        return f"🔧 {tool}" if tool else "🔧 正在使用工具"
     if name == "agent.status":
         return app_status(p)
     return None
@@ -271,7 +291,7 @@ def app_status(p):
     agent.status payload: activity_emoji + activity_text (e.g. "🦆 Planning
     ducks"); generic ones ("is working") get ⏳ and a subject."""
     if p.get("activity_code") == "online":
-        return "⏳ Muse is wrapping up…"     # idle; the turn end is being confirmed
+        return "⏳ Muse 正在收尾…"     # idle; the turn end is being confirmed
     t = str(p.get("activity_text") or p.get("status_text") or "").strip()
     if not t:
         return None
@@ -323,7 +343,7 @@ class Turn:
         self.msg_id = None
         self.user_seq = None
         self.parts = collections.OrderedDict()   # message id -> text so far
-        self.status = "⏳ Muse is working…"
+        self.status = "⏳ Muse 正在处理…"
         self.started = bot.clock()
         self.last_edit = 0.0
         self.last_delta = 0.0
@@ -613,7 +633,7 @@ class Bot:
         self.workers = {}
         from concurrent.futures import ThreadPoolExecutor
         self.media_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tg-dl")  # concurrent downloads
-        self.awaiting = {}         # chat_id -> "cookies"
+        self.login_request = None   # (profile, monotonic deadline) in the owner’s private chat
         self.claimed = set()       # approval ids already being decided
         self.decided_approvals = {}  # approval_id -> decision, decided in this process
         self._inflight_claims = {}  # approval_id -> _InFlightClaim being decided
@@ -673,13 +693,16 @@ class Bot:
     def chat_state(self, chat_id):
         with self.lock:
             chats = self.state["chats"].setdefault(self.profile, {})
-            return chats.setdefault(str(chat_id), {"session_id": None, "title": "main chat"})
+            chat = chats.setdefault(str(chat_id), {"session_id": None, "title": "主聊天"})
+            if chat.get("session_id") is None:
+                chat["title"] = "主聊天"
+            return chat
 
     def set_chat(self, chat_id, session_id, title):
         with self.lock:
             self.state["chats"].setdefault(self.profile, {})[str(chat_id)] = {
                 "session_id": session_id,
-                "title": title or ("side chat" if session_id else "main chat")}
+                "title": title or ("分支聊天" if session_id else "主聊天")}
             self.save_state()
         self.ensure_monitors()
 
@@ -719,15 +742,17 @@ class Bot:
               "disable_web_page_preview": True, "disable_notification": True if silent else None}
         if html:
             body = md_to_html(text) if html == "md" else text
-            if len(body) <= 4096:
+            if len(body) <= 4096 or len(_strip_tags(body)) <= 4096:
                 try:
                     return self.api.call("sendMessage", text=body, parse_mode="HTML", **kw)["message_id"]
                 except TelegramError as e:
                     if not e.parse_error:
                         raise
-            if html is True:
-                text = _strip_tags(text)
-        return self.api.call("sendMessage", text=text[:4096], **kw)["message_id"]
+            text = _strip_tags(body)
+        for start in range(0, max(1, len(text)), 4096):
+            kw["reply_markup"] = markup if start + 4096 >= len(text) else None
+            mid = self.api.call("sendMessage", text=text[start:start + 4096], **kw)["message_id"]
+        return mid
 
     def send_md(self, chat_id, text, markup=None, **kw):
         return self.send(chat_id, text, markup, html="md", **kw)
@@ -737,7 +762,7 @@ class Bot:
         try:
             if html:
                 body = md_to_html(text) if html == "md" else text
-                if len(body) <= 4096:
+                if len(body) <= 4096 or len(_strip_tags(body)) <= 4096:
                     try:
                         self.api.call("editMessageText", chat_id=chat_id, message_id=msg_id, text=body,
                                       parse_mode="HTML", reply_markup=markup,
@@ -746,10 +771,14 @@ class Bot:
                     except TelegramError as e:
                         if not e.parse_error:
                             raise
-                if html is True:
-                    text = _strip_tags(text)
-            self.api.call("editMessageText", chat_id=chat_id, message_id=msg_id, text=text[:4096],
-                          reply_markup=markup, disable_web_page_preview=True)
+                text = _strip_tags(body)
+            if len(text) > 4096:
+                self.api.call("editMessageText", chat_id=chat_id, message_id=msg_id, text=text[:4096],
+                              disable_web_page_preview=True)
+                self.send(chat_id, text[4096:], markup, html=False)
+            else:
+                self.api.call("editMessageText", chat_id=chat_id, message_id=msg_id, text=text,
+                              reply_markup=markup, disable_web_page_preview=True)
         except TelegramError as e:
             if not e.not_modified:
                 raise
@@ -832,8 +861,8 @@ class Bot:
         caption = (prefix + label).strip() or None
         what = label or name
         if (r.get("byte_len") or 0) > UPLOAD_LIMIT:
-            self.send(chat_id, f"📎 {esc(prefix)}<b>{esc(what)}</b> is {r['byte_len'] // (1024 * 1024)} MB, "
-                               f"too big for Telegram. Get it with <code>muse-cli download</code>.")
+            self.send(chat_id, f"📎 {esc(prefix)}<b>{esc(what)}</b> 的大小为 {r['byte_len'] // (1024 * 1024)} MB，"
+                               f"超过 Telegram 的大小限制，可用 <code>muse-cli download</code> 下载。")
             return True
         t0 = time.monotonic()
         try:
@@ -842,8 +871,8 @@ class Bot:
         except Exception as e:  # noqa: BLE001
             log.warning("media download failed seq=%s %s: %s", seq, name, str(e)[:200])
             self.release_media(chat_id, session_id, seq, r)
-            self.send(chat_id, f"📎 {esc(prefix)}Muse showed <b>{esc(what)}</b>, but I could not fetch it "
-                               f"({esc(type(e).__name__)}). /files lists it for a retry.")
+            self.send(chat_id, f"📎 {esc(prefix)}无法下载 Muse 提供的 <b>{esc(what)}</b>"
+                               f"（{esc(type(e).__name__)}）。可用 /files 重试。")
             return True
         t2 = time.monotonic()
         try:
@@ -854,8 +883,8 @@ class Bot:
         except Exception as e:  # noqa: BLE001
             log.warning("media send failed seq=%s %s: %s", seq, name, str(e)[:200])
             self.release_media(chat_id, session_id, seq, r)
-            self.send(chat_id, f"📎 {esc(prefix)}could not send <b>{esc(what)}</b> to Telegram "
-                               f"({esc(str(e)[:150])}).")
+            self.send(chat_id, f"📎 {esc(prefix)}无法将 <b>{esc(what)}</b> 发送到 Telegram"
+                               f"（{esc(str(e)[:150])}）。")
         return True
 
     # -- media shown during a turn: sent the moment it appears ---------------------
@@ -932,7 +961,7 @@ class Bot:
         """Short output as a message (<pre> when pre), long output as a file."""
         if len(text) > CHUNK:
             name = stem if "." in stem else stem + ".txt"
-            self.send_doc(chat_id, name, text.encode(), caption=f"{name} ({len(text)} chars)", markup=markup)
+            self.send_doc(chat_id, name, text.encode(), caption=f"{name}（{len(text)} 个字符）", markup=markup)
         elif pre:
             self.send(chat_id, f"<pre>{esc(text)}</pre>", markup)
         else:
@@ -964,10 +993,10 @@ class Bot:
             self.save_state()
         log.warning("muse.ai auth failed: %s", err)
         self.notify(
-            "🔑 <b>muse.ai cookies expired</b> (profile <code>%s</code>), so Muse is unreachable.\n"
-            "Re-export them on a computer with Chrome: <code>%s</code>, then send the cookies here "
-            "with /login (or copy them to <code>%s</code> on this server). I keep retrying and "
-            "will tell you when it works again." % (esc(self.profile), esc(backend.cli_cmd("auth export")),
+            "🔑 <b>muse.ai 登录已过期</b>，当前配置为 <code>%s</code>，暂时无法连接 Muse。\n"
+            "请在装有 Chrome 的电脑上运行 <code>%s</code> 重新导出 Cookie，然后"
+            "在私聊中用 /login 更新，或将文件复制到服务器的 <code>%s</code>。"
+            "连接恢复后会通知你。" % (esc(self.profile), esc(backend.cli_cmd("auth export")),
                                                     esc(backend.cookies_file())))
 
     def auth_ok(self):
@@ -978,15 +1007,15 @@ class Bot:
                 return
             self.state["auth_broken"] = False
             self.save_state()
-        self.notify("✅ muse.ai login works again.", silent=True)
+        self.notify("✅ muse.ai 登录已恢复。", silent=True)
 
     def muse_down(self, err, secs):
         """Muse unreachable for a while (not a blip): one notice until it is back."""
-        self.notify("⚠️ <b>Can't reach Muse</b> for %s (%s). I keep reconnecting and will tell "
-                    "you when it works again." % (fmt_secs(secs), esc(str(err)[:200])), silent=True)
+        self.notify("⚠️ <b>暂时无法连接 Muse</b>，已持续 %s（%s）。"
+                    "正在重连，连接恢复后会通知你。" % (fmt_secs(secs), esc(str(err)[:200])), silent=True)
 
     def muse_up(self, secs):
-        self.notify("✅ Reconnected to Muse (was down %s)." % fmt_secs(secs), silent=True)
+        self.notify("✅ 已重新连接 Muse，中断了 %s。" % fmt_secs(secs), silent=True)
 
     # -- dispatch ---------------------------------------------------------------
     def handle_update(self, u):
@@ -1016,29 +1045,49 @@ class Bot:
     def on_message(self, msg, uid):
         chat_id = msg["chat"]["id"]
         text = msg.get("text") or ""
-        if self.awaiting.get(chat_id) == "cookies" and ((text and not text.startswith("/"))
-                                                         or msg.get("document")):
-            return self.background(self.take_cookies, chat_id, msg)
         if text.startswith("/"):
             head, _, rest = text.partition(" ")
             name = head[1:].split("@", 1)[0].lower()
+            if name in ("login", "cancel"):
+                # Consume these in update order, before the next message can arrive.
+                return self.run_command(chat_id, uid, name, rest.strip(), msg)
             return self.background(self.run_command, chat_id, uid, name, rest.strip(), msg)
+        doc_name = (msg.get("document") or {}).get("file_name") or ""
+        cookie_document = "cookie" in doc_name.lower() and doc_name.lower().endswith((".txt", ".json"))
+        if cookie_document or looks_like_login(text):
+            if uid == chat_id == self.owner:
+                with self.lock:
+                    pending = self.login_request
+                    self.login_request = None
+                if pending and pending[0] == self.profile and time.monotonic() < pending[1]:
+                    return self.background(self.take_cookies, chat_id, msg, pending[0])
+            return self.background(self.send, chat_id, "请先在与机器人的私聊中运行 /login，再发送登录信息。")
         media = self.media_of(msg)
+        if msg.get("document") and uid == chat_id == self.owner:
+            with self.lock:
+                pending = self.login_request
+            if pending and time.monotonic() < pending[1]:
+                # Older clients accepted arbitrary export filenames. Inspect small
+                # documents before forwarding a possible session cookie as an attachment.
+                if (media.get("size") or 0) <= 1024 * 1024:
+                    return self.background(self.check_login_document, chat_id, msg, media, pending)
         if media:
             return self.background(self.upload_and_send, chat_id, msg, media)
+        if msg.get("sticker"):
+            return self.background(self.send, chat_id, "暂不支持贴纸。可以发图片、文件或文字给 Muse。")
         if text.strip():
             self.enqueue(chat_id, ("text", text, time.time()))
 
     def run_command(self, chat_id, uid, name, arg, msg):
         fn = getattr(self, "cmd_" + name, None) if re.fullmatch(r"[a-z_]+", name) else None
         if fn is None:
-            return self.send(chat_id, f"Unknown command /{esc(name)}. /help lists them.")
-        if name in ("raw", "update", "login", "profile") and uid != self.owner:
-            return self.send(chat_id, "Only the owner can use that command.")
+            return self.send(chat_id, f"未知命令 /{esc(name)}。用 /help 查看可用命令。")
+        if name in ("raw", "update", "login", "cancel", "profile") and uid != self.owner:
+            return self.send(chat_id, "只有机器人所有者可以使用这个命令。")
         try:
             fn(chat_id, arg, msg=msg, uid=uid)
         except AuthError:
-            self.send(chat_id, "🔑 muse.ai login expired. Use /login to send new cookies.")
+            self.send(chat_id, "🔑 muse.ai 登录已过期，请用 /login 更新 Cookie。")
         except (GatewayError, TimeoutError, ValueError, ConnectionError, TelegramError) as e:
             self.send(chat_id, f"⚠️ {esc(str(e)[:600])}")
 
@@ -1064,7 +1113,7 @@ class Bot:
         try:
             getattr(self, "cb_" + action)(chat_id, mid, *args)
         except AuthError:
-            self.send(chat_id, "🔑 muse.ai login expired. Use /login to send new cookies.")
+            self.send(chat_id, "🔑 muse.ai 登录已过期，请用 /login 更新 Cookie。")
         except (GatewayError, TimeoutError, ValueError, ConnectionError, TelegramError) as e:
             self.send(chat_id, f"⚠️ {esc(str(e)[:600])}")
 
@@ -1112,7 +1161,7 @@ class Bot:
         with self.lock:
             still_queued = bool(self.queues[chat_id])
         if still_queued:
-            self.send(chat_id, "⏳ Queued: Muse is still on your previous message. /stop cancels it.",
+            self.send(chat_id, "⏳ 消息已排队。Muse 还在处理上一条消息，可用 /stop 停止任务并清空队列。",
                       silent=True)
 
     def _drain(self, chat_id):
@@ -1139,18 +1188,19 @@ class Bot:
         self.turns[chat_id] = turn
         log.info("turn start chat=%s session=%s text=%r", chat_id, turn.session_id or MAIN,
                  short(text))
-        bubble_err = []
 
         def bubble():
             try:
                 mid = self.api.call("sendMessage", chat_id=chat_id,
-                                    text="⏳ Sending to Muse…")["message_id"]
+                                    text="⏳ 正在发送给 Muse…")["message_id"]
                 with turn.edit_lock:
-                    if turn.msg_id is None:
+                    if turn.msg_id is None and not turn.finished:
                         turn.msg_id = mid
-                turn.timing.mark("bubble_sent")
+                        turn.timing.mark("bubble_sent")
+                        return
+                self.drop_status_bubble(chat_id, mid, "⬆️")
             except Exception as e:  # noqa: BLE001
-                bubble_err.append(e)
+                log.warning("status bubble failed: %s", e)
         bubble_t = None
         try:
             # The status bubble goes to Telegram while the message goes to Muse.
@@ -1171,13 +1221,11 @@ class Bot:
                 turn.timing.mark("delivered")
                 if bubble_t is not None:
                     bubble_t.join(timeout=30)
-                if bubble_err:
-                    raise bubble_err[0]
                 log.info("turn delivered chat=%s seq=%s", chat_id, user_seq)
                 if user_seq is None:
                     log.warning("turn chat=%s: no delivery ack", chat_id)
-                    self.edit(chat_id, turn.msg_id, "⚠️ Muse did not confirm delivery within 30 s. "
-                              "Check /history before sending again.", html=False)
+                    self._turn_error(turn, "⚠️ Muse 在 30 秒内未确认收到消息。"
+                                     "请先用 /history 查看记录，再决定是否重发。")
                     return
                 turn.user_seq = user_seq
                 turn.dirty = True
@@ -1193,7 +1241,7 @@ class Bot:
         except AuthError:
             if bubble_t is not None:
                 bubble_t.join(timeout=30)    # edit the bubble rather than leave it behind
-            self._turn_error(turn, "🔑 muse.ai login expired. Send new cookies with /login.")
+            self._turn_error(turn, "🔑 muse.ai 登录已过期，请用 /login 更新 Cookie。")
         except Exception as e:  # noqa: BLE001
             log.exception("turn error")
             if bubble_t is not None:
@@ -1212,11 +1260,14 @@ class Bot:
         self.turns[chat_id] = turn
         log.info("turn resume chat=%s session=%s after_seq=%s", chat_id, session_id or MAIN, after_seq)
         try:
-            turn.msg_id = self.api.call("sendMessage", chat_id=chat_id,
-                                        text="⏳ Muse is continuing…")["message_id"]
+            try:
+                turn.msg_id = self.api.call("sendMessage", chat_id=chat_id,
+                                            text="⏳ Muse 正在继续处理…")["message_id"]
+            except (TelegramError, OSError, TimeoutError) as e:
+                log.warning("resume status bubble failed: %s", e)
             self._follow(turn, after_seq, require_running=False)
         except AuthError:
-            self._turn_error(turn, "🔑 muse.ai login expired. Send new cookies with /login.")
+            self._turn_error(turn, "🔑 muse.ai 登录已过期，请用 /login 更新 Cookie。")
         except Exception as e:  # noqa: BLE001
             log.exception("resume error")
             self._turn_error(turn, f"⚠️ {type(e).__name__}: {str(e)[:400]}")
@@ -1319,34 +1370,34 @@ class Bot:
         for entry in list(self.auto_log):
             t, aid, title = entry[0], entry[1], entry[2]
             decision = entry[3] if len(entry) > 3 else FOREVER
-            label = "always" if decision == FOREVER else "once"
+            label = "总是允许" if decision == FOREVER else "仅这一次"
             where = " ".join(str(x) for x in entry[4:6] if x)
             if t >= turn.started:
-                notes.append(f"✅ auto-approved ({label}): {title or aid}" + (f" [{where}]" if where else ""))
+                notes.append(f"✅ 已自动审批（{label}）：{title or aid}" + (f" [{where}]" if where else ""))
         markup = None
         if outcome == "needs_input":
             opts = question_options(res)
             markup = keyboard([[button(lbl, self.cb("answer", val))] for lbl, val in opts])
-            notes.append("❓ Muse is asking. Tap an answer or type your reply.")
+            notes.append("❓ Muse 需要你回答。可以点选答案，也可以直接发消息。")
         elif outcome == "needs_approval":
             rows = []
             for a in res.get("approvals") or []:
-                notes.append(f"🔐 Approval: {a.get('title')}: {a.get('question') or ''}")
+                notes.append(f"🔐 待审批：{a.get('title')}　{a.get('question') or ''}")
                 args = (turn.session_id, turn.title, turn.user_seq)
                 rows.append(self.approval_row(a, args))
                 self.notified.add(a["approval_id"])
             markup = keyboard(rows)
         elif outcome == "failed":
-            notes.append("⏹ Stopped." if turn.cancel_requested
-                         else f"⚠️ Muse's turn ended: {res.get('status')}")
+            notes.append("⏹ 已停止。" if turn.cancel_requested
+                         else f"⚠️ Muse 的本轮任务已结束：{status_label(res.get('status'))}")
         elif outcome == "timeout":
             if turn.cancel_requested:
-                notes.append("⏹ Stop requested; Muse did not confirm the stop. Check /status.")
+                notes.append("⏹ 已请求停止，Muse 尚未确认。请用 /status 查看状态。")
             else:
-                notes.append(f"⌛ Still running after {fmt_secs(TURN_TIMEOUT)}; I'll forward "
-                             "Muse's replies when they arrive.")
+                notes.append(f"⌛ 任务已运行 {fmt_secs(TURN_TIMEOUT)}，"
+                             "收到 Muse 的回复后会转发到这里。")
         for e in res.get("auto_approve_errors") or []:
-            notes.append(f"⚠️ could not auto-approve {e.get('approval_id')}: {e.get('error')}")
+            notes.append(f"⚠️ 无法自动审批 {e.get('approval_id')}：{e.get('error')}")
         turn.wait_media()
         evs = self.turn_history(turn)
         # Cap the watermark at what this turn delivered: the history window
@@ -1363,12 +1414,12 @@ class Bot:
         media = [(q, r) for q, r in media_from_events(evs, turn.user_seq or 0)
                  if not self.media_sent(chat_id, turn.session_id, q, r)]
         if len(media) > MAX_FILES_PER_TURN:
-            notes.append(f"📎 {len(media) - MAX_FILES_PER_TURN} more file(s): see /files")
+            notes.append(f"📎 还有 {len(media) - MAX_FILES_PER_TURN} 个文件，可用 /files 查看。")
             media = media[:MAX_FILES_PER_TURN]
         stem = f"muse-reply-{turn.user_seq}"
         if not media:
-            body = text or ("(no reply text)" if outcome in ("done", "needs_input") else "")
-            full = (body + ("\n\n" if body and notes else "") + "\n".join(notes)).strip() or "(done)"
+            body = text or ("（没有回复正文）" if outcome in ("done", "needs_input") else "")
+            full = (body + ("\n\n" if body and notes else "") + "\n".join(notes)).strip() or "（已完成）"
             self.deliver_reply(chat_id, turn.msg_id, full, markup, stem=stem)
         else:
             self.deliver_interleaved(turn, res.get("replies") or [], media, notes, markup, stem)
@@ -1461,7 +1512,7 @@ class Bot:
             if bubble:
                 self.deliver_reply(chat_id, turn.msg_id, t, mk, stem=stem)
             elif needs_document(t):
-                self.send_doc(chat_id, doc_name(stem, t), t.encode(), caption="Muse's full reply", markup=mk)
+                self.send_doc(chat_id, doc_name(stem, t), t.encode(), caption="Muse 的完整回复", markup=mk)
             else:
                 self.send_md(chat_id, t, mk)
 
@@ -1481,11 +1532,17 @@ class Bot:
                 put(tail or "⬆️", markup)
 
     def deliver_reply(self, chat_id, msg_id, text, markup=None, stem="muse-reply"):
+        if msg_id is None:
+            if needs_document(text):
+                self.send_doc(chat_id, doc_name(stem, text), text.encode(), caption="Muse 的完整回复", markup=markup)
+            else:
+                self.send_md(chat_id, text, markup)
+            return
         if needs_document(text):
-            preview = text[:1500].rstrip() + "\n\n… (full reply attached)"
+            preview = text[:1500].rstrip() + "\n\n…（完整回复见附件）"
             self.edit(chat_id, msg_id, preview)
             self.send_doc(chat_id, doc_name(stem, text), text.encode(),
-                          caption="Muse's full reply", markup=markup)
+                          caption="Muse 的完整回复", markup=markup)
             return
         pieces = split_text(text)
         self.edit(chat_id, msg_id, pieces[0], markup if len(pieces) == 1 else None)
@@ -1685,8 +1742,8 @@ class Bot:
                             self.notified.add(aid)
                             to_notify.append(d)
                 for d in to_notify:
-                    label = "always" if decisions.get(d["approval_id"], FOREVER) == FOREVER else "once"
-                    self.notify(f"✅ Auto-approved ({label}): {esc(d.get('title') or d['approval_id'])}",
+                    label = "总是允许" if decisions.get(d["approval_id"], FOREVER) == FOREVER else "仅这一次"
+                    self.notify(f"✅ 已自动审批（{label}）：{esc(d.get('title') or d['approval_id'])}",
                                 silent=True)
             # Approvals auto-approve may not decide (no forever option and
             # the allow_once fallback off, or deny-only) would otherwise sit
@@ -1704,7 +1761,7 @@ class Bot:
             self.notify(self.approval_text(d), self.approval_markup(d))
 
     def approval_text(self, d):
-        t = f"🔐 <b>{esc(d.get('title') or 'Approval')}</b>\n{esc(d.get('question') or '')}"
+        t = f"🔐 <b>{esc(d.get('title') or '待审批')}</b>\n{esc(d.get('question') or '')}"
         if d.get("why"):
             t += f"\n<i>{esc(d['why'])}</i>"
         return t
@@ -1776,34 +1833,35 @@ class Bot:
                         "mime": m.get("mime_type"), "size": m.get("file_size")}
         return None
 
-    def upload_and_send(self, chat_id, msg, media):
-        try:
-            data, _fp = self.api.download(media["file_id"])
-        except (ValueError, TelegramError, ConnectionError) as e:
-            return self.send(chat_id, f"⚠️ Could not fetch that file from Telegram: {esc(str(e))}")
+    def upload_and_send(self, chat_id, msg, media, data=None):
+        if data is None:
+            try:
+                data, _fp = self.api.download(media["file_id"])
+            except (ValueError, TelegramError, ConnectionError) as e:
+                return self.send(chat_id, f"⚠️ 无法从 Telegram 下载文件：{esc(str(e))}")
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", media["name"]).strip("._") or "file"
         path = f"{INBOX}/{time.strftime('%Y%m%d-%H%M%S')}-{safe}"
         try:
             self.muse.fs(lambda fs: fs.write_file(path, data, overwrite=False))
         except AuthError:
-            return self.send(chat_id, "🔑 muse.ai login expired. Use /login.")
+            return self.send(chat_id, "🔑 muse.ai 登录已过期，请用 /login 更新 Cookie。")
         except (GatewayError, TimeoutError) as e:
-            return self.send(chat_id, f"⚠️ Upload to System Files failed: {esc(str(e)[:300])}")
+            return self.send(chat_id, f"⚠️ 上传到系统文件失败：{esc(str(e)[:300])}")
         except Exception as e:  # noqa: BLE001 - never fail silently on the user
             log.exception("upload failed path=%s bytes=%d", path, len(data))
-            return self.send(chat_id, f"⚠️ Upload to System Files failed ({esc(type(e).__name__)}): "
+            return self.send(chat_id, f"⚠️ 上传到系统文件失败（{esc(type(e).__name__)}）："
                                       f"{esc(str(e)[:300])}")
         caption = (msg.get("caption") or "").strip()
-        note = (f"[Telegram attachment saved in your System Files at {path} "
-                f"({len(data)} bytes{', ' + media['mime'] if media.get('mime') else ''})]")
-        self.send(chat_id, f"📥 Saved to <code>{esc(path)}</code>", silent=True)
+        note = (f"[Telegram 附件已保存到系统文件：{path}"
+                f"（{len(data)} 字节{', ' + media['mime'] if media.get('mime') else ''}）]")
+        self.send(chat_id, f"📥 已保存到 <code>{esc(path)}</code>", silent=True)
         self.enqueue(chat_id, ("text", f"{caption}\n\n{note}" if caption
-                               else f"I sent you a file from Telegram. {note}"))
+                               else f"我从 Telegram 发来了一个文件。{note}"))
 
     # -- commands ---------------------------------------------------------------
     def cmd_start(self, chat_id, arg, **_):
-        self.send(chat_id, f"👋 Connected to Muse (profile <code>{esc(self.profile)}</code>). "
-                           "Type a message to talk to Muse; /help lists commands.")
+        self.send(chat_id, f"👋 已连接到 Muse，当前配置为 <code>{esc(self.profile)}</code>。"
+                           "直接发消息即可聊天，用 /help 查看命令。")
 
     def cmd_help(self, chat_id, arg, **_):
         self.send(chat_id, HELP)
@@ -1822,7 +1880,7 @@ class Bot:
         if turn:
             turn.cancel_requested = True
             turn.recheck_requested = True
-            turn.status = "⏹ stopping…"
+            turn.status = "⏹ 正在停止…"
             turn.dirty = True
             # The turn ends on Muse's cancelled status; stop following it after
             # a grace period anyway so the chat never stays stuck.
@@ -1830,9 +1888,9 @@ class Bot:
                 timer = threading.Timer(20, lambda: setattr(turn, "stop_waiting", True))
                 timer.daemon = True
                 timer.start()
-        text = "⏹ Stopped Muse's turn." if cancelled else "⏹ Stop sent; Muse reported nothing running."
+        text = "⏹ 已停止 Muse 的当前任务。" if cancelled else "⏹ 已发送停止请求。Muse 当前没有正在运行的任务。"
         if dropped:
-            text += f" Dropped {dropped} queued message(s)."
+            text += f" 已清空队列中的 {dropped} 条消息。"
         self.send(chat_id, text)
 
     def cmd_status(self, chat_id, arg, **_):
@@ -1855,7 +1913,7 @@ class Bot:
                  f"未读：<code>{esc(json.dumps(st.get('unread'), ensure_ascii=False)[:200])}</code>",
                  f"当前聊天：{here}",
                  f"当前状态：{now}",
-                 f"Muse 任务（服务端）：<code>{esc(server)}</code>",
+                 f"Muse 任务（服务端）：<code>{esc(status_label(server))}</code>",
                  f"配置：<code>{esc(self.profile)}</code> · 自动审批："
                  f"{'开启（总是允许）' if self.auto_approve else '关闭'} · 备用选项「仅这一次」："
                  f"{'开启' if self.auto_allow_once else '关闭'} · 进度转发："
@@ -1866,7 +1924,7 @@ class Bot:
         self.send(chat_id, "\n".join(lines))
 
     def cmd_main(self, chat_id, arg, **_):
-        self.set_chat(chat_id, None, "main chat")
+        self.set_chat(chat_id, None, "主聊天")
         self.send(chat_id, "💬 已切换到<b>主聊天</b>。")
 
     def cmd_new(self, chat_id, arg, **_):
@@ -1874,9 +1932,9 @@ class Bot:
             d = backend.session_start(g, arg or None)
         sid = d.get("session_id") or d.get("id") or (d.get("session") or {}).get("session_id")
         if not sid:
-            return self.send(chat_id, f"⚠️ Muse returned no session id: <code>{esc(json.dumps(d)[:300])}</code>")
-        self.set_chat(chat_id, sid, arg or "new chat")
-        self.send(chat_id, f"🆕 Now in a new side chat: <b>{esc(arg or 'new chat')}</b>")
+            return self.send(chat_id, f"⚠️ Muse 未返回会话 ID：<code>{esc(json.dumps(d)[:300])}</code>")
+        self.set_chat(chat_id, sid, arg or "新聊天")
+        self.send(chat_id, f"🆕 已进入新的分支聊天：<b>{esc(arg or '新聊天')}</b>")
 
     def _sessions(self):
         with self.muse.gw() as g:
@@ -1893,12 +1951,12 @@ class Bot:
         cur = self.chat_state(chat_id)["session_id"]
         pages = max(1, (len(rows) + CHATS_PAGE - 1) // CHATS_PAGE)
         page = max(0, min(page, pages - 1))
-        btns = [[button("💬 主聊天" + (" ✓" if not cur else ""), self.cb("open", None, "main chat"))]]
+        btns = [[button("💬 主聊天" + (" ✓" if not cur else ""), self.cb("open", None, "主聊天"))]]
         for r in rows[page * CHATS_PAGE:(page + 1) * CHATS_PAGE]:
             label = ("📌 " if r["pinned"] else "") + (r["title"] or "未命名")
             if r["session_id"] == cur:
                 label += " ✓"
-            btns.append([button(label, self.cb("open", r["session_id"], r["title"] or "untitled"))])
+            btns.append([button(label, self.cb("open", r["session_id"], r["title"] or "未命名"))])
         nav = []
         if page > 0:
             nav.append(button("◀ 上一页", self.cb("chats_page", page - 1)))
@@ -1927,10 +1985,10 @@ class Bot:
         for e in self.muse.history(cs["session_id"], n * 3):
             name, t = e.get("event_name"), ev_text(e)
             if t and name in ("message.user", "message.assistant"):
-                msgs.append(("🧑 You" if name == "message.user" else "🤖 Muse", clean_text(t)))
+                msgs.append(("🧑 你" if name == "message.user" else "🤖 Muse", clean_text(t)))
         msgs = msgs[-n:]
         if not msgs:
-            return self.send(chat_id, "No messages here yet.")
+            return self.send(chat_id, "这个聊天还没有消息。")
         text = "\n\n".join(f"{who}: {t}" for who, t in msgs)
         self.reply_long(chat_id, f"📜 {cs['title']}\n\n{text}", stem="history.txt")
 
@@ -1941,7 +1999,7 @@ class Bot:
     def _current_thread(self, chat_id):
         cs = self.chat_state(chat_id)
         if not cs["session_id"]:
-            self.send(chat_id, "That works on side chats. Open one with /chats or make one with /new.")
+            self.send(chat_id, "这个命令只能用于分支聊天。请用 /chats 打开一个，或用 /new 新建。")
             return None
         return cs
 
@@ -1954,33 +2012,33 @@ class Bot:
 
     def cmd_rename(self, chat_id, arg, **_):
         if not arg:
-            return self.send(chat_id, "Usage: /rename &lt;new title&gt;")
+            return self.send(chat_id, "用法：/rename &lt;新标题&gt;")
         cs = self._session_op(chat_id, "rename", arg)
         if cs:
             self.set_chat(chat_id, cs["session_id"], arg)
-            self.send(chat_id, f"✏️ Renamed to <b>{esc(arg)}</b>")
+            self.send(chat_id, f"✏️ 已重命名为<b>{esc(arg)}</b>")
 
     def cmd_pin(self, chat_id, arg, **_):
         if self._session_op(chat_id, "pin"):
-            self.send(chat_id, "📌 Pinned.")
+            self.send(chat_id, "📌 已置顶。")
 
     def cmd_unpin(self, chat_id, arg, **_):
         if self._session_op(chat_id, "unpin"):
-            self.send(chat_id, "Unpinned.")
+            self.send(chat_id, "已取消置顶。")
 
     def cmd_unarchive(self, chat_id, arg, **_):
         if self._session_op(chat_id, "unarchive"):
-            self.send(chat_id, "📤 Unarchived.")
+            self.send(chat_id, "📤 已取消归档。")
 
     def cmd_archive(self, chat_id, arg, **_):
         if self._session_op(chat_id, "archive"):
-            self.set_chat(chat_id, None, "main chat")
-            self.send(chat_id, "🗄 Archived. Back in the main chat.")
+            self.set_chat(chat_id, None, "主聊天")
+            self.send(chat_id, "🗄 已归档，已回到主聊天。")
 
     def cmd_delete(self, chat_id, arg, **_):
         cs = self._current_thread(chat_id)
         if cs:
-            self.send(chat_id, f"Delete side chat <b>{esc(cs['title'])}</b> for good?",
+            self.send(chat_id, f"要永久删除分支聊天 <b>{esc(cs['title'])}</b> 吗？",
                       keyboard([[button("🗑 确认删除", self.cb("delete", cs["session_id"])),
                                  button("取消", self.cb("noop"))]]))
 
@@ -1988,12 +2046,12 @@ class Bot:
         with self.muse.gw() as g:
             backend.session_op(g, "delete", session_id)
         if self.chat_state(chat_id)["session_id"] == session_id:
-            self.set_chat(chat_id, None, "main chat")
-        self.edit(chat_id, mid, "🗑 Deleted. Back in the main chat.", html=False)
+            self.set_chat(chat_id, None, "主聊天")
+        self.edit(chat_id, mid, "🗑 已删除分支聊天。", html=False)
 
     def cb_noop(self, chat_id, mid, *a):
         if mid:
-            self.edit(chat_id, mid, "Cancelled.", html=False)
+            self.edit(chat_id, mid, "已取消。", html=False)
 
     def cmd_approvals(self, chat_id, arg, **_):
         with self.muse.gw() as g:
@@ -2069,14 +2127,14 @@ class Bot:
                 seen.add(r["path"])
                 rows.append(r)
         if not rows:
-            return self.send(chat_id, "No files in recent messages here.")
+            return self.send(chat_id, "最近的聊天消息里没有文件。")
         btns = [[button("📥 " + os.path.basename(r["path"].split("?")[0])[:50], self.cb("dl", r))]
                 for r in rows[:12]]
-        self.send(chat_id, "Recent files (newest first). Tap one to get it:", keyboard(btns), html=False)
+        self.send(chat_id, "最近的文件按时间从新到旧排列，点选即可下载。", keyboard(btns), html=False)
 
     def cb_dl(self, chat_id, mid, r):
         if (r.get("byte_len") or 0) > UPLOAD_LIMIT:
-            return self.send(chat_id, "Too big for Telegram (50 MB); use muse-cli download.")
+            return self.send(chat_id, "文件超过 Telegram 的 50 MB 限制，请用 muse-cli download 下载。")
         with self.muse.gw() as g:
             data = g.download_file(r)
         self.send_doc(chat_id, os.path.basename(r["path"].split("?")[0]) or "file", data)
@@ -2088,8 +2146,8 @@ class Bot:
             parts = shlex.split(arg)
         except ValueError as e:
             return self.send(chat_id, f"⚠️ {esc(e)}")
-        usage = ("Usage: /fs ls [path] · tree [path] [depth] · cat|get|stat &lt;path&gt; · "
-                 "find &lt;name&gt; · mkdir &lt;path&gt; · mv &lt;src&gt; &lt;dst&gt; [-f] · rm [-r] &lt;path&gt;")
+        usage = ("用法：/fs ls [路径] · tree [路径] [深度] · cat|get|stat &lt;路径&gt; · "
+                 "find &lt;名称&gt; · mkdir &lt;路径&gt; · mv &lt;源路径&gt; &lt;目标路径&gt; [-f] · rm [-r] &lt;路径&gt;")
         if not parts:
             return self.send(chat_id, usage)
         op, rest = parts[0].lower(), parts[1:]
@@ -2102,7 +2160,7 @@ class Bot:
             lines = [("📁 " if e.get("type") == "directory" else "📄 ") + e["name"]
                      + ("" if e.get("type") == "directory" else f"  {fmt_size(e.get('size'))}")
                      for e in ents]
-            return self.reply_long(chat_id, f"/{norm(path)}\n" + ("\n".join(lines) or "(empty)"),
+            return self.reply_long(chat_id, f"/{norm(path)}\n" + ("\n".join(lines) or "（空）"),
                                    stem="ls.txt", pre=True)
         if op == "tree":
             depth = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 2
@@ -2117,82 +2175,83 @@ class Bot:
         if op == "find" and path:
             ents = self.muse.fs(lambda fs: fs.search(path, 50))
             lines = [e.get("path") or e.get("name") or json.dumps(e) for e in ents]
-            return self.reply_long(chat_id, "\n".join(lines) or "nothing found", stem="find.txt", pre=True)
+            return self.reply_long(chat_id, "\n".join(lines) or "未找到匹配项", stem="find.txt", pre=True)
+        if op in ("cat", "get") and path:
+            st = self.muse.fs(lambda fs: fs.stat(path))
+            if st.get("kind") in ("dir", "directory") or st.get("type") == "directory":
+                return self.send(chat_id, "这是文件夹。请用 /fs ls 查看内容，再选择其中的文件。")
         if op == "cat" and path:
             data = self.muse.fs(lambda fs: fs.read_file(path, max_bytes=5 * 1024 * 1024))
             name = os.path.basename(norm(path)) or "file"
             if b"\0" in data[:8192]:
-                return self.send_doc(chat_id, name, data, caption=f"/{norm(path)} (binary)")
+                return self.send_doc(chat_id, name, data, caption=f"/{norm(path)}（二进制文件）")
             text = data.decode("utf-8", "replace")
             if len(text) > CHUNK:
                 return self.send_doc(chat_id, name, data, caption=f"/{norm(path)}")
-            return self.send(chat_id, f"<b>/{esc(norm(path))}</b>\n<pre>{esc(text) or '(empty)'}</pre>")
+            return self.send(chat_id, f"<b>/{esc(norm(path))}</b>\n<pre>{esc(text) or '（空）'}</pre>")
         if op == "get" and path:
-            st = self.muse.fs(lambda fs: fs.stat(path))
-            if st.get("kind") in ("dir", "directory"):
-                return self.send(chat_id, "That is a folder; /fs ls it and get the files one by one.")
             data = self.muse.fs(lambda fs: fs.read_file(path))
             if len(data) > UPLOAD_LIMIT:
-                return self.send(chat_id, "Too big for Telegram (50 MB).")
+                return self.send(chat_id, "文件超过 Telegram 的 50 MB 限制。")
             return self.send_doc(chat_id, os.path.basename(norm(path)) or "file", data,
                                  caption=f"/{norm(path)}")
         if op == "mkdir" and path:
             self.muse.fs(lambda fs: fs.mkdir(path, parents=True))
-            return self.send(chat_id, f"📁 Created <code>/{esc(norm(path))}</code>")
+            return self.send(chat_id, f"📁 已创建 <code>/{esc(norm(path))}</code>")
         if op == "mv" and len(rest) == 2:
             self.muse.fs(lambda fs: fs.move(rest[0], rest[1], overwrite="-f" in flags))
-            return self.send(chat_id, f"Moved <code>/{esc(norm(rest[0]))}</code> → "
+            return self.send(chat_id, f"已移动 <code>/{esc(norm(rest[0]))}</code> → "
                                       f"<code>/{esc(norm(rest[1]))}</code>")
         if op == "rm" and path:
             rec = bool(flags & {"-r", "-rf", "-R", "-fr"})
-            what = " and everything in it" if rec else ""
-            return self.send(chat_id, f"Delete <code>/{esc(norm(path))}</code>{what}?",
+            what = " 及其中所有内容" if rec else ""
+            return self.send(chat_id, f"确定删除 <code>/{esc(norm(path))}</code>{what}？",
                              keyboard([[button("🗑 确认删除", self.cb("fs_rm", norm(path), rec)),
                                         button("取消", self.cb("noop"))]]))
         self.send(chat_id, usage)
 
     def cb_fs_rm(self, chat_id, mid, path, recursive):
         self.muse.fs(lambda fs: fs.delete(path, recursive=recursive))
-        self.edit(chat_id, mid, f"🗑 Deleted /{path}", html=False)
+        self.edit(chat_id, mid, f"🗑 已删除 /{path}", html=False)
 
     def cmd_feed(self, chat_id, arg, **_):
         n = int(arg) if arg.strip().isdigit() else 10
         rows = backend.feed_rows(self.muse.call("feed.list", query={"limit": n}), n)
         if not rows:
-            return self.send(chat_id, "Your feed is empty.")
-        self.send(chat_id, "📰 <b>Feed</b>\n" + "\n".join(
-            f"• {esc(r['title'] or '(untitled)')} <i>{esc(r['date'] or '')}</i>" for r in rows))
+            return self.send(chat_id, "暂无动态。")
+        self.send(chat_id, "📰 <b>动态</b>\n" + "\n".join(
+            f"• {esc(r['title'] or '未命名')} <i>{esc(r['date'] or '')}</i>" for r in rows))
 
     def cmd_goals(self, chat_id, arg, **_):
         rows = backend.goal_rows(self.muse.call("goals.list"))
         if not rows:
-            return self.send(chat_id, "No goals.")
-        self.send(chat_id, "🎯 <b>Goals</b>\n" + "\n".join(
-            f"• {esc(r['title'] or '(untitled)')} [{esc(r['status'] or '?')}] <code>{esc(r['id'])}</code>"
-            for r in rows) + "\n\n/goal &lt;id&gt; for details")
+            return self.send(chat_id, "暂无目标。")
+        self.send(chat_id, "🎯 <b>目标</b>\n" + "\n".join(
+            f"• {esc(r['title'] or '未命名')} [{esc(status_label(r['status']))}] <code>{esc(r['id'])}</code>"
+            for r in rows) + "\n\n使用 /goal &lt;ID&gt; 查看详情")
 
     def cmd_goal(self, chat_id, arg, **_):
         if not arg:
-            return self.send(chat_id, "Usage: /goal &lt;id&gt; (ids from /goals)")
+            return self.send(chat_id, "用法：/goal &lt;ID&gt;，可用 /goals 查看目标 ID。")
         d = self.muse.call("goals.get", path_params={"id": arg.strip()})
         g = d.get("goal", d) if isinstance(d, dict) else {}
         head = ""
         if isinstance(g, dict):
-            head = f"🎯 <b>{esc(g.get('title') or '')}</b> [{esc(g.get('status') or '')}]\n"
+            head = f"🎯 <b>{esc(g.get('title') or '')}</b> [{esc(status_label(g.get('status')))}]\n"
             if g.get("subtitle") or g.get("description"):
                 head += esc(g.get("subtitle") or g.get("description")) + "\n"
         body = json.dumps(d, indent=1, ensure_ascii=False)
         if len(body) > 3000:
-            self.send(chat_id, head or "Goal:")
+            self.send(chat_id, head or "目标详情")
             return self.send_doc(chat_id, "goal.json", body.encode())
         self.send(chat_id, f"{head}<pre>{esc(body)}</pre>")
 
     def cmd_ideas(self, chat_id, arg, **_):
         rows = backend.idea_rows(self.muse.call("api.idea-cards.list"))
         if not rows:
-            return self.send(chat_id, "No idea cards right now.")
+            return self.send(chat_id, "暂无点子。")
         for r in rows[:15]:
-            self.send(chat_id, f"💡 <b>{esc(r['title'] or '(untitled)')}</b>"
+            self.send(chat_id, f"💡 <b>{esc(r['title'] or '未命名')}</b>"
                                + (f"\n<i>{esc(r['section'])}</i>" if r.get("section") else ""),
                       keyboard([[button("▶️ 执行", self.cb("idea_exec", r["id"], r["title"]))]]),
                       silent=True)
@@ -2201,8 +2260,8 @@ class Bot:
         cs = self.chat_state(chat_id)
         with self.muse.gw() as g:
             backend.idea_execute(g, idea_id, cs["session_id"])
-        self.send(chat_id, f"▶️ Muse is working on: <b>{esc(title or idea_id)}</b>. "
-                           "Replies arrive here when they land.")
+        self.send(chat_id, f"▶️ Muse 正在处理 <b>{esc(title or idea_id)}</b>。"
+                           "完成后会把回复发到这里。")
 
     def cmd_usage(self, chat_id, arg, **_):
         try:
@@ -2210,30 +2269,44 @@ class Bot:
         except AuthError as e:
             self.auth_problem(e)
             raise
-        self.send(chat_id, "📊 " + esc("\n".join(backend.usage_lines(u))))
+        label = u["label"] or u["plan"] or "套餐"
+        value = u["value_label"]
+        if not value and u["used_percent"] is not None:
+            value = f"已用 {u['used_percent']}%"
+        lines = [f"📊 {label}：{value or status_label(u['state'])}"]
+        if u["resets_at"]:
+            lines.append(f"重置时间：{u['resets_at']}")
+        if u["quota_status"] and u["quota_status"] != "SUFFICIENT":
+            lines.append(f"配额状态：{u['quota_status']}")
+        bonus = u["bonus_tokens"]
+        lines.append(f"额外额度：{bonus['value_label']}（永久有效）" if bonus else "额外额度：无")
+        if u["upgrade"] and not u["paid"]:
+            lines.append("升级套餐：https://muse.ai/settings")
+        self.send(chat_id, esc("\n".join(lines)))
 
     def cmd_wake(self, chat_id, arg, **_):
         r = backend.wake_vm(self.muse.config())
-        self.send(chat_id, f"⏰ Wake requested: HTTP {r.get('status')}"
+        self.send(chat_id, f"⏰ 已请求唤醒虚拟机，HTTP 状态码为 {r.get('status')}"
                            f"<pre>{esc(json.dumps(r.get('body'), ensure_ascii=False)[:800])}</pre>")
 
     def cmd_profile(self, chat_id, arg, **_):
         rows = backend.list_profiles()
         btns = [[button(("✓ " if r["active"] else "") + r["name"] + ("" if r["cookies"] else "（未登录）"),
                         self.cb("profile", r["name"]))] for r in rows]
-        self.send(chat_id, f"Active profile: <b>{esc(self.profile)}</b>. Tap one to switch:", keyboard(btns))
+        self.send(chat_id, f"当前配置为 <b>{esc(self.profile)}</b>，点选即可切换。", keyboard(btns))
 
     def cb_profile(self, chat_id, mid, name):
         if name == self.profile:
-            return self.send(chat_id, f"Already on <b>{esc(name)}</b>.")
+            return self.send(chat_id, f"当前已在使用 <b>{esc(name)}</b>。")
         self.switch_profile(name)
-        self.send(chat_id, f"🔀 Switched to profile <b>{esc(name)}</b>. "
-                           f"Here: {esc(self.chat_state(chat_id)['title'])}")
+        self.send(chat_id, f"🔀 已切换到配置 <b>{esc(name)}</b>。"
+                           f"当前聊天：{esc(self.chat_state(chat_id)['title'])}")
 
     def switch_profile(self, name):
         backend.validate_profile_name(name)
         self.stop_monitors()
         with self.lock:
+            self.login_request = None
             backend.activate_profile(name)
             self.state["profile"] = name
             self.state.pop("auth_broken", None)
@@ -2242,55 +2315,92 @@ class Bot:
         self.ensure_monitors()
 
     def cmd_login(self, chat_id, arg, **_):
-        self.awaiting[chat_id] = "cookies"
-        self.send(chat_id, "🔑 Send the muse.ai cookies now: the <code>cookies.txt</code> file from "
-                           "<code>muse-cli auth export</code>, or one line like "
-                           "<code>hatch_sess=…; other=…</code>. I delete your message after reading it. "
-                           f"They replace <code>{esc(backend.cookies_file())}</code> (old one kept as .bak).")
+        if chat_id != self.owner:
+            return self.send(chat_id, "请在与机器人的私聊中运行 /login。")
+        with self.lock:
+            self.login_request = (self.profile, time.monotonic() + 300)
+        self.send(chat_id, "🔑 请在 5 分钟内发送 <code>muse-cli auth export</code> 导出的 "
+                           "<code>cookies.txt</code>，或粘贴完整的 Cookie 行。验证格式后会删除该消息。"
+                           "可用 /cancel 取消，普通消息仍会发给 Muse。")
 
-    def take_cookies(self, chat_id, msg):
-        self.awaiting.pop(chat_id, None)
-        if msg.get("document"):
-            data, _ = self.api.download(msg["document"]["file_id"], limit=1024 * 1024)
-            text = data.decode("utf-8", "replace")
-        else:
-            text = msg.get("text") or ""
+    def cmd_cancel(self, chat_id, arg, **_):
+        if chat_id != self.owner:
+            return self.send(chat_id, "请在与机器人的私聊中取消登录。")
+        with self.lock:
+            self.login_request = None
+        self.send(chat_id, "已退出登录流程。")
+
+    def check_login_document(self, chat_id, msg, media, pending):
+        try:
+            data, _ = self.api.download(media["file_id"], limit=1024 * 1024)
+        except (ValueError, TelegramError, OSError):
+            return self.send(chat_id, "读取附件失败。请重新发送，或用 /cancel 退出登录流程。")
+        text = data.decode("utf-8-sig", errors="replace")
+        if not looks_like_login(text):
+            return self.upload_and_send(chat_id, msg, media, data)
+        with self.lock:
+            if self.login_request != pending or time.monotonic() >= pending[1]:
+                return self.send(chat_id, "登录请求已失效，请重新运行 /login。")
+            self.login_request = None
+        self.take_cookies(chat_id, msg, pending[0], text)
+
+    def take_cookies(self, chat_id, msg, profile, text=None):
+        try:
+            if text is None and msg.get("document"):
+                data, _ = self.api.download(msg["document"]["file_id"], limit=1024 * 1024)
+                text = data.decode("utf-8-sig")
+            elif text is None:
+                text = msg["text"]
+            with self.lock:
+                if self.profile != profile:
+                    return self.send(chat_id, "当前配置已切换，请重新运行 /login。")
+                backend.ensure_config_dir()
+                path = backend.cookies_file()
+                with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as tmp:
+                    candidate = os.path.join(tmp, "cookies.txt")
+                    with open(candidate, "w", encoding="utf-8") as fh:
+                        fh.write(text.strip() + "\n")
+                    os.chmod(candidate, 0o600)
+                    header = load_cookies(candidate)
+                    if not any(re.fullmatch(r"hatch_sess=[^\s;]+", item.strip())
+                               for item in header.split(";")):
+                        raise ValueError("missing session cookie")
+                    if os.path.exists(path):
+                        backup = os.path.join(tmp, "old")
+                        shutil.copyfile(path, backup)
+                        os.chmod(backup, 0o600)
+                        os.replace(backup, path + ".bak")
+                    os.replace(candidate, path)
+        except (AuthError, ValueError):
+            return self.send(chat_id, "登录信息无效。请用 /login 重试，并提供含有效 hatch_sess 的 Cookie。")
+        except (TelegramError, OSError):
+            return self.send(chat_id, "读取或保存登录信息失败，请用 /login 重试。")
         try:
             self.api.call("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
         except Exception:  # noqa: BLE001
-            pass
-        if "hatch_sess" not in text:
-            return self.send(chat_id, "⚠️ No hatch_sess cookie in that, so nothing changed. /login to retry.")
-        backend.ensure_config_dir()
-        path = backend.cookies_file()
-        if os.path.exists(path):
-            os.replace(path, path + ".bak")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(text.strip() + "\n")
-        os.chmod(path, 0o600)
+            self.send(chat_id, "无法自动删除含 Cookie 的消息，请手动删除。")
         self.muse.reset()      # new cookies: reconnect with them
         try:
             with self.muse.gw() as g:
                 st = backend.status_data(g)
-            self.send(chat_id, f"✅ Cookies saved and working (VM <code>{esc(st.get('vm_id'))}</code>).")
+            self.send(chat_id, f"✅ 已保存 Cookie，登录验证成功。虚拟机为 <code>{esc(st.get('vm_id'))}</code>。")
             self.ensure_monitors(restart=True)
         except Exception as e:  # noqa: BLE001
-            self.send(chat_id, f"⚠️ Saved, but Muse still refuses: {esc(str(e)[:300])}")
+            self.send(chat_id, f"⚠️ Cookie 已保存，但连接 Muse 失败：{esc(str(e)[:300])}")
 
     def cmd_update(self, chat_id, arg, msg=None, **_):
         from ..update import upgrade_argv
         argv = upgrade_argv()
-        self.send(chat_id, f"⬆️ Running <code>{esc(' '.join(argv))}</code>…")
+        self.send(chat_id, f"⬆️ 正在运行 <code>{esc(' '.join(argv))}</code>…")
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=900)
             output, rc = (r.stdout + r.stderr)[-3000:], r.returncode
         except (OSError, subprocess.TimeoutExpired) as e:
             output, rc = str(e), 1
-        self.send(chat_id, f"<pre>{esc(output.strip() or '(no output)')}</pre>\nexit {rc}")
+        self.send(chat_id, f"<pre>{esc(output.strip() or '（无输出）')}</pre>\n退出码：{rc}")
         if rc != 0:
-            return self.send(chat_id, "⚠️ Upgrade failed; still running the old version.")
-        self.send(chat_id, "♻️ Restarting the bot…")
+            return self.send(chat_id, "⚠️ 更新失败，机器人仍在运行原版本。")
+        self.send(chat_id, "♻️ 正在重启机器人…")
         self.restart()
 
     def restart(self):
@@ -2312,14 +2422,14 @@ class Bot:
         from ..gateway import ROUTES
         method, _, body = arg.strip().partition(" ")
         if not method:
-            return self.send(chat_id, "Usage: /raw &lt;method&gt; [json body]; path params go in "
+            return self.send(chat_id, "用法：/raw &lt;方法&gt; [JSON 请求体]。路径参数写在 "
                                       "<code>{\"_params\": {...}}</code>")
         if method not in ROUTES:
-            return self.send(chat_id, f"Unknown method <code>{esc(method)}</code> ({len(ROUTES)} known).")
+            return self.send(chat_id, f"未知方法 <code>{esc(method)}</code>，共有 {len(ROUTES)} 个已知方法。")
         try:
             payload = json.loads(body) if body.strip() else None
         except ValueError as e:
-            return self.send(chat_id, f"⚠️ invalid JSON: {esc(e)}")
+            return self.send(chat_id, f"⚠️ JSON 格式有误：{esc(e)}")
         pp = None
         if isinstance(payload, dict) and isinstance(payload.get("_params"), dict):
             pp = payload.pop("_params")
@@ -2330,8 +2440,9 @@ class Bot:
 
     # -- background monitor --------------------------------------------------------
     def monitored_sessions(self):
-        chats = self.state["chats"].get(self.profile, {})
-        return {None} | {c.get("session_id") for c in chats.values() if c.get("session_id")}
+        with self.lock:
+            chats = self.state["chats"].get(self.profile, {})
+            return {None} | {c.get("session_id") for c in chats.values() if c.get("session_id")}
 
     def ensure_monitors(self, restart=False):
         if self.sync or self.stopping:
@@ -2382,14 +2493,15 @@ class Bot:
         if not new and not media:
             self.set_watermark(session_id, top)
             return
-        chats = self.state["chats"].get(self.profile, {})
+        with self.lock:
+            chats = self.state["chats"].get(self.profile, {}).copy()
         targets = [int(c) for c, st in chats.items() if st.get("session_id") == session_id]
         if not targets and self.owner:
             targets = [self.owner]
-        title = "main chat"
+        title = "主聊天"
         if session_id:
             title = next((st.get("title") for st in chats.values()
-                          if st.get("session_id") == session_id and st.get("title")), "side chat")
+                          if st.get("session_id") == session_id and st.get("title")), "分支聊天")
         items = sorted([(e.get("seq") or 0, 0, "text", e) for e in new]
                        + [(q, 1, "media", r) for q, r in media], key=lambda x: (x[0], x[1]))
         for seq, _o, kind, val in items:
@@ -2422,7 +2534,7 @@ class Bot:
             lines, self.watch_buf = self.watch_buf, []
             self.watch_last = self.clock()
         if len(lines) > 20:
-            lines = lines[:20] + [f"(+{len(lines) - 20} more)"]
+            lines = lines[:20] + [f"（另有 {len(lines) - 20} 条进度）"]
         self.notify("\n".join(lines), silent=True, html=False)
 
     # -- main loop -------------------------------------------------------------
@@ -2599,7 +2711,7 @@ def read_token(stdin=None, prompt=getpass.getpass):
     """The bot token from stdin (piped) or a hidden prompt; never from argv."""
     stdin = stdin or sys.stdin
     if stdin.isatty():
-        return prompt("Telegram bot token from @BotFather (hidden): ").strip()
+        return prompt("请输入 @BotFather 提供的机器人令牌（输入时隐藏）：").strip()
     return stdin.readline().strip()
 
 
@@ -2618,7 +2730,7 @@ def pair(api, code, timeout=600, out=print, sleep=time.sleep):
             ups = api.call("getUpdates", offset=offset, timeout=20, allowed_updates=["message"],
                            _http_timeout=30)
         except (TelegramError, ConnectionError) as e:
-            out(f"(telegram: {e}; retrying)")
+            out(f"（Telegram 请求失败，正在重试：{e}）")
             sleep(3)
             continue
         for u in ups or []:
@@ -2631,7 +2743,7 @@ def pair(api, code, timeout=600, out=print, sleep=time.sleep):
                 uid = m["from"]["id"]
                 try:
                     api.call("sendMessage", chat_id=m["chat"]["id"],
-                             text="✅ Paired with muse-backend. Only you can use this bot now.")
+                             text="✅ 已与 Muse 配对，现在可以给机器人发消息了。")
                     api.call("getUpdates", offset=offset, timeout=0, _http_timeout=15)
                 except Exception:  # noqa: BLE001
                     pass
@@ -2646,10 +2758,10 @@ def cmd_tg_setup(args, stdin=None, api_factory=TelegramAPI, pair_fn=pair):
     token = read_token(stdin)
     if not token:
         if not conf.get("token"):
-            print("no token given (paste it at the prompt or pipe it on stdin)", file=sys.stderr)
+            print("未提供令牌。请在提示时粘贴，或通过标准输入传入。", file=sys.stderr)
             sys.exit(2)
         token = conf["token"]
-        print("keeping the saved token", file=sys.stderr)
+        print("继续使用已保存的令牌", file=sys.stderr)
     try:
         api = api_factory(token)
         me = api.call("getMe")
@@ -2657,9 +2769,9 @@ def cmd_tg_setup(args, stdin=None, api_factory=TelegramAPI, pair_fn=pair):
         print(str(e), file=sys.stderr)
         sys.exit(2)
     except TelegramError as e:
-        print(f"Telegram rejected the token: {e.description}", file=sys.stderr)
+        print(f"Telegram 拒绝了该令牌：{e.description}", file=sys.stderr)
         sys.exit(2)
-    print(f"Bot: @{me.get('username')} ({me.get('first_name')})")
+    print(f"机器人：@{me.get('username')} ({me.get('first_name')})")
     same_bot = conf.get("token") == token
     allowed = set(int(x) for x in (conf.get("allowed_user_ids") or [])) if same_bot else set()
     allowed |= set(args.allow or [])
@@ -2669,20 +2781,20 @@ def cmd_tg_setup(args, stdin=None, api_factory=TelegramAPI, pair_fn=pair):
     if not args.no_pair and not (args.allow and owner):
         code = f"{secrets.randbelow(10**6):06d}"
         print()
-        print("Pair your Telegram account: open the bot and send this message to it:")
+        print("请打开下面的机器人链接并发送配对命令：")
         print(f"  https://t.me/{me.get('username')}")
         print(f"  /start {code}")
-        print(f"(waiting up to {args.pair_timeout}s; Ctrl+C to stop)", flush=True)
+        print(f"（最多等待 {args.pair_timeout} 秒，可按 Ctrl+C 取消）", flush=True)
         uid = pair_fn(api, code, timeout=args.pair_timeout)
         if uid is None:
-            print("no pairing message arrived; run setup again (or pass --allow YOUR_USER_ID)",
+            print("等待配对超时。请重新运行 setup，或用 --allow 指定 Telegram 用户 ID。",
                   file=sys.stderr)
             sys.exit(1)
-        print(f"paired: Telegram user {uid}")
+        print(f"已配对 Telegram 用户 {uid}")
         allowed.add(int(uid))
         owner = owner or int(uid)
     if not owner:
-        print("no owner: pair (drop --no-pair) or pass --allow USER_ID", file=sys.stderr)
+        print("尚未设置所有者。请去掉 --no-pair 进行配对，或传入 --allow USER_ID。", file=sys.stderr)
         sys.exit(2)
     conf.update(token=token, owner_id=int(owner), allowed_user_ids=sorted(allowed | {int(owner)}),
                 bot_username=me.get("username"))
@@ -2691,10 +2803,10 @@ def cmd_tg_setup(args, stdin=None, api_factory=TelegramAPI, pair_fn=pair):
         api.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
     except Exception:  # noqa: BLE001
         pass
-    print(f"saved {path} (mode 600)")
-    print("Next:")
-    print(f"  {backend.cli_cmd('telegram install-service')}   # run it as a systemd service")
-    print(f"  {backend.cli_cmd('telegram run')}               # or run it in this terminal")
+    print(f"已保存到 {path}（权限 600）")
+    print("接下来可运行以下命令")
+    print(f"  {backend.cli_cmd('telegram install-service')}   # 作为 systemd 服务运行")
+    print(f"  {backend.cli_cmd('telegram run')}               # 在当前终端运行")
 
 
 def service_name(profile):
@@ -2732,11 +2844,11 @@ def find_exe():
 
 def cmd_tg_install_service(args):
     if not os.path.exists(config_path()):
-        print(f"run `{backend.cli_cmd('telegram setup')}` first", file=sys.stderr)
+        print(f"请先运行 `{backend.cli_cmd('telegram setup')}`", file=sys.stderr)
         sys.exit(2)
     user_mode = args.user
     if not user_mode and os.geteuid() != 0 and not args.dry_run:
-        print("a system unit needs root: run this as root, or add --user", file=sys.stderr)
+        print("安装系统服务需要 root 权限。也可加上 --user 安装用户服务。", file=sys.stderr)
         sys.exit(2)
     import pwd
     exe = find_exe()
@@ -2754,25 +2866,25 @@ def cmd_tg_install_service(args):
         print(text)
         return
     if shutil.which("systemctl") is None:
-        print(f"systemctl not found; run `{exe} telegram run` under your own supervisor", file=sys.stderr)
+        print(f"找不到 systemctl，请用自己的进程管理器运行 `{exe} telegram run`。", file=sys.stderr)
         sys.exit(1)
     os.makedirs(unit_dir, exist_ok=True)
     with open(unit_path, "w") as fh:
         fh.write(text)
     os.chmod(unit_path, 0o644)
-    print(f"wrote {unit_path}")
+    print(f"已写入 {unit_path}")
     sc = ["systemctl"] + (["--user"] if user_mode else [])
     for cmd in (sc + ["daemon-reload"], sc + ["enable", name], sc + ["restart", name]):
         r = subprocess.run(cmd, capture_output=True, text=True)
         print("$ " + " ".join(cmd) + ("" if r.returncode == 0 else
-                                      f"  -> exit {r.returncode}: {r.stderr.strip()}"))
+                                      f"  → 退出码 {r.returncode}：{r.stderr.strip()}"))
         if r.returncode != 0:
             sys.exit(1)
     if user_mode:
-        print(f"tip: `loginctl enable-linger {pwd.getpwuid(os.getuid()).pw_name}` keeps it running "
-              "after you log out")
-    print(f"status: systemctl {'--user ' if user_mode else ''}status {name}")
-    print(f"logs:   journalctl {'--user ' if user_mode else ''}-u {name} -f")
+        print(f"运行 `loginctl enable-linger {pwd.getpwuid(os.getuid()).pw_name}` 可让服务"
+              "在退出登录后继续运行。")
+    print(f"查看状态：systemctl {'--user ' if user_mode else ''}status {name}")
+    print(f"查看日志：journalctl {'--user ' if user_mode else ''}-u {name} -f")
 
 
 def cmd_tg_status(args):
@@ -2813,7 +2925,7 @@ def cmd_tg_run(args):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     conf = read_json(config_path())
     if not conf.get("token"):
-        print(f"not set up: run `{backend.cli_cmd('telegram setup')}`", file=sys.stderr)
+        print(f"尚未配置，请运行 `{backend.cli_cmd('telegram setup')}`", file=sys.stderr)
         sys.exit(2)
     bot = Bot(TelegramAPI(conf["token"]))
     try:
@@ -2826,26 +2938,26 @@ def cmd_tg_run(args):
 
 
 def add_telegram_parser(sub):
-    p = sub.add_parser("telegram", help="Telegram bot that operates your Muse (setup, run, install-service)")
+    p = sub.add_parser("telegram", help="配置和运行连接 Muse 的 Telegram 机器人")
     t = p.add_subparsers(dest="op", required=True)
-    q = t.add_parser("setup", help="save the bot token (stdin or hidden prompt) and pair your account",
-                     description="Reads the @BotFather token from stdin or a hidden prompt (never an "
-                                 "argument), checks it, then prints a pairing code: send `/start CODE` "
-                                 "to the bot to become its owner. Writes telegram.json (mode 600) in "
-                                 "the active profile's folder.")
+    q = t.add_parser("setup", help="保存机器人令牌并配对 Telegram 账号",
+                     description="通过标准输入或隐藏提示读取 @BotFather 令牌。"
+                                 "验证成功后会显示配对码，请向机器人发送 /start 配对码。"
+                                 "配置将写入当前配置目录下的 telegram.json"
+                                 "（权限 600）。")
     q.add_argument("--allow", type=int, action="append", metavar="USER_ID",
-                   help="also allow this Telegram user id (repeatable); the first becomes owner "
-                        "when there is none, which skips pairing")
-    q.add_argument("--no-pair", action="store_true", help="skip the /start pairing step")
-    q.add_argument("--pair-timeout", type=int, default=600, help="seconds to wait for /start CODE")
+                   help="允许指定的 Telegram 用户 ID（可重复传入）。"
+                        "尚无所有者时，第一个用户将成为所有者，并跳过配对。")
+    q.add_argument("--no-pair", action="store_true", help="跳过 /start 配对步骤")
+    q.add_argument("--pair-timeout", type=int, default=600, help="等待配对命令的秒数")
     q.set_defaults(fn=cmd_tg_setup)
-    q = t.add_parser("run", help="run the bot in the foreground (what the service runs)")
+    q = t.add_parser("run", help="在前台运行机器人")
     q.add_argument("-v", "--verbose", action="store_true")
     q.set_defaults(fn=cmd_tg_run)
-    q = t.add_parser("install-service", help="write and enable a systemd unit (Restart=always)")
-    q.add_argument("--user", action="store_true", help="a systemd --user unit instead of a system unit")
-    q.add_argument("--dry-run", action="store_true", help="print the unit, change nothing")
+    q = t.add_parser("install-service", help="安装并启用 systemd 服务（Restart=always）")
+    q.add_argument("--user", action="store_true", help="安装当前用户的 systemd 服务")
+    q.add_argument("--dry-run", action="store_true", help="仅打印服务单元内容")
     q.set_defaults(fn=cmd_tg_install_service)
-    q = t.add_parser("status", help="config, allowed users, token check, service state")
-    q.add_argument("--offline", action="store_true", help="skip the Telegram token check")
+    q = t.add_parser("status", help="查看配置、允许的用户、令牌检查结果和服务状态")
+    q.add_argument("--offline", action="store_true", help="跳过 Telegram 令牌检查")
     q.set_defaults(fn=cmd_tg_status)

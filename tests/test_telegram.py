@@ -178,6 +178,8 @@ class FakeGateway:
         if method == "fs.delete":
             s.fs.pop(body["path"], None)
             return {}
+        if method == "fs.stat":
+            return {"kind": "file" if body["path"] in s.fs else "dir"}
         if method == "fs.read":
             data = s.fs.get(body["path"], b"")
             return {"data_base64": base64.b64encode(data).decode(), "eof": True}
@@ -302,7 +304,7 @@ def test_owner_gets_help(env):
 def test_owner_only_commands(env):
     env.bot.conf["allowed_user_ids"] = [OWNER, 2002]
     env.bot.handle_update(msg("/raw identity", user=2002))
-    assert "Only the owner" in env.tg.sent()[-1]["text"]
+    assert "只有机器人所有者" in env.tg.sent()[-1]["text"]
     env.bot.handle_update(msg("/raw identity"))
     assert "Muse" in env.tg.sent()[-1]["text"]
 
@@ -328,7 +330,7 @@ def test_message_streams_and_finishes(env):
     env.bot.handle_update(msg("reply with pong"))
     assert env.s.sent_texts == [(None, "reply with pong")]
     texts = env.tg.texts()
-    assert texts[0] == "⏳ Sending to Muse…"
+    assert texts[0] == "⏳ 正在发送给 Muse…"
     # a plain-text streaming edit showed the partial reply, then the final HTML edit
     partial = [t for t in texts if t.startswith("po\n") or t.startswith("pong\n")]
     assert partial, texts
@@ -344,7 +346,7 @@ def test_html_parse_error_falls_back_to_plain(env):
     env.tg.html_fails = 1
     env.bot.handle_update(msg("hi"))
     last = env.tg.sent("editMessageText")[-1]
-    assert "parse_mode" not in last and last["text"] == "**bold** reply"
+    assert "parse_mode" not in last and last["text"] == "bold reply"
 
 
 def test_long_reply_is_split(env):
@@ -361,7 +363,7 @@ def test_huge_reply_becomes_document(env):
     env.bot.handle_update(msg("code please"))
     assert env.tg.docs and env.tg.docs[-1]["name"].endswith(".md")
     assert b"print(1)" in env.tg.docs[-1]["data"]
-    assert "full reply attached" in env.tg.sent("editMessageText")[-1]["text"]
+    assert "完整回复见附件" in env.tg.sent("editMessageText")[-1]["text"]
 
 
 def test_split_text_limits_and_fences():
@@ -408,7 +410,7 @@ def test_numbered_question_buttons():
 def test_plain_question_gets_generic_buttons_and_free_text_reply(env):
     env.s.reply = "Should I continue?"
     env.bot.handle_update(msg("do it"))
-    assert "👍 Yes" in env.tg.buttons()
+    assert "👍 是" in env.tg.buttons()
     env.s.reply = "done"
     env.bot.handle_update(msg("yes, continue"))
     assert env.s.sent_texts[-1] == (None, "yes, continue")
@@ -459,7 +461,7 @@ def test_new_rename_archive_delete(env):
     assert env.s.ops[-1] == ("session.delete", {"method": "/api/session/delete", "session_id": sid})
     assert env.bot.chat_state(OWNER)["session_id"] is None
     env.bot.handle_update(msg("/archive"))
-    assert "side chats" in env.tg.sent()[-1]["text"]
+    assert "分支聊天" in env.tg.sent()[-1]["text"]
 
 
 def test_history(env):
@@ -467,7 +469,7 @@ def test_history(env):
     env.s.add(None, "message.assistant", "hello <you>")
     env.bot.handle_update(msg("/history 2"))
     t = env.tg.sent()[-1]["text"]
-    assert "🧑 You: hi there" in t and "&lt;you&gt;" in t
+    assert "🧑 你: hi there" in t and "&lt;you&gt;" in t
 
 
 # -- approvals ---------------------------------------------------------------------------
@@ -501,7 +503,7 @@ def test_turn_auto_approves_forever_by_default(env):
     env.bot.handle_update(msg("clone the repo"))
     assert env.s.decided == [("a1", "allow_always")]
     final = env.tg.sent("editMessageText")[-1]["text"]
-    assert "cloned" in final and "auto-approved (always): Share info with github.com" in final
+    assert "cloned" in final and "已自动审批（总是允许）：Share info with github.com" in final
 
 
 def test_turn_with_autoapprove_off_shows_buttons_and_resumes(env):
@@ -511,7 +513,7 @@ def test_turn_with_autoapprove_off_shows_buttons_and_resumes(env):
     env.s.approvals = [APPROVAL]
     env.s.script = lambda sid: [ts("running"), snapshot(APPROVAL)]
     env.bot.handle_update(msg("clone the repo"))
-    assert "🔐 Approval" in env.tg.sent("editMessageText")[-1]["text"]
+    assert "🔐 待审批" in env.tg.sent("editMessageText")[-1]["text"]
     assert env.s.decided == []
     env.s.script = lambda sid: [ts("running"), lambda: env.s.add(sid, "message.assistant", "cloned"),
                                 ts("completed")]
@@ -597,8 +599,8 @@ def test_turn_auto_approves_once_and_notes_it(env):
     env.bot.handle_update(msg("clone the repo"))
     assert env.s.decided == [("a9", "allow_once")]
     final = env.tg.sent("editMessageText")[-1]["text"]
-    assert "cloned" in final and "auto-approved (once): Share info with github.com" in final
-    assert "auto-approved (always)" not in final
+    assert "cloned" in final and "已自动审批（仅这一次）：Share info with github.com" in final
+    assert "已自动审批（总是允许）" not in final
 
 
 def test_autoapprove_once_rejects_extra_tokens(env):
@@ -793,10 +795,10 @@ def test_on_pending_labels_survive_auto_log_truncation(env):
     items = [dict(NO_FOREVER, approval_id=f"a{i}") for i in range(55)]
     env.bot.on_pending(items)
     assert len(env.s.decided) == 55
-    labels = [t for t in env.tg.texts() if "Auto-approved" in (t or "")]
+    labels = [t for t in env.tg.texts() if "已自动审批" in (t or "")]
     assert len(labels) == 55
-    assert all("(once)" in t for t in labels)
-    assert not any("(always)" in t for t in labels)
+    assert all("（仅这一次）" in t for t in labels)
+    assert not any("（总是允许）" in t for t in labels)
 
 
 def test_on_pending_waits_for_inflight_claim(env, monkeypatch):
@@ -831,9 +833,9 @@ def test_on_pending_waits_for_inflight_claim(env, monkeypatch):
     assert results["first"] == ["a9"]
     assert len(calls) == 1
     assert env.s.decided == [("a9", "allow_once")]
-    labels = [x for x in env.tg.texts() if "Auto-approved" in (x or "")]
+    labels = [x for x in env.tg.texts() if "已自动审批" in (x or "")]
     assert len(labels) == 1
-    assert "(once)" in labels[0]
+    assert "（仅这一次）" in labels[0]
 
 
 def test_on_pending_takes_over_after_inflight_failure(env, monkeypatch):
@@ -869,9 +871,9 @@ def test_on_pending_takes_over_after_inflight_failure(env, monkeypatch):
     assert results["first"] == []
     assert len(calls) == 2
     assert env.s.decided == [("a9", "allow_once")]
-    labels = [x for x in env.tg.texts() if "Auto-approved" in (x or "")]
+    labels = [x for x in env.tg.texts() if "已自动审批" in (x or "")]
     assert len(labels) == 1
-    assert "(once)" in labels[0]
+    assert "（仅这一次）" in labels[0]
 
 
 def test_on_pending_concurrent_waiters_notify_once(env, monkeypatch):
@@ -909,7 +911,7 @@ def test_on_pending_concurrent_waiters_notify_once(env, monkeypatch):
     assert all(not m.is_alive() for m in monitors)
     assert len(calls) == 1
     assert env.s.decided == [("a9", "allow_once")]
-    labels = [x for x in env.tg.texts() if "Auto-approved" in (x or "")]
+    labels = [x for x in env.tg.texts() if "已自动审批" in (x or "")]
     assert len(labels) == 1
 
 
@@ -945,7 +947,7 @@ def test_on_pending_inflight_failure_notifies_nothing(env, monkeypatch):
     assert results["first"] == []
     assert env.s.decided == []
     assert "a9" not in env.bot.claimed
-    labels = [x for x in env.tg.texts() if "Auto-approved" in (x or "")]
+    labels = [x for x in env.tg.texts() if "已自动审批" in (x or "")]
     assert labels == []
 
 
@@ -987,7 +989,7 @@ def test_turn_with_bad_allow_once_env_follows_state_off(env, monkeypatch):
     env.s.script = lambda sid: [ts("running"), snapshot(NO_FOREVER), ts("completed")]
     env.bot.handle_update(msg("clone the repo"))
     assert env.s.decided == []
-    assert "Approval" in env.tg.sent("editMessageText")[-1]["text"]
+    assert "待审批" in env.tg.sent("editMessageText")[-1]["text"]
 
 
 def test_turn_with_bad_allow_once_env_follows_state_on(env, monkeypatch):
@@ -1002,7 +1004,7 @@ def test_turn_with_bad_allow_once_env_follows_state_on(env, monkeypatch):
     env.bot.handle_update(msg("clone the repo"))
     assert env.s.decided == [("a9", "allow_once")]
     final = env.tg.sent("editMessageText")[-1]["text"]
-    assert "auto-approved (once)" in final
+    assert "已自动审批（仅这一次）" in final
 
 
 def test_tg_status_shows_allow_once_toggle(env, capsys):
@@ -1044,8 +1046,8 @@ def test_stop_during_turn(env):
     env.s.script = script
     env.bot.handle_update(msg("count to 100"))
     assert env.s.cancels == [{}]
-    assert any("Stopped Muse's turn" in (t or "") for t in env.tg.texts())
-    assert "⏹ Stopped." in env.tg.sent("editMessageText")[-1]["text"]
+    assert any("已停止 Muse 的当前任务" in (t or "") for t in env.tg.texts())
+    assert "⏹ 已停止。" in env.tg.sent("editMessageText")[-1]["text"]
 
 
 def test_stop_in_side_chat_and_idle(env):
@@ -1058,7 +1060,7 @@ def test_queue_while_busy(env):
     env.bot.turns[OWNER] = tgbot.Turn(env.bot, OWNER, None, "main chat")
     env.bot.workers[OWNER] = object()
     env.bot.handle_update(msg("second"))
-    assert "Queued" in env.tg.sent()[-1]["text"]
+    assert "已排队" in env.tg.sent()[-1]["text"]
     assert [j[:2] for j in env.bot.queues[OWNER]] == [("text", "second")]
 
 
@@ -1106,7 +1108,7 @@ def test_feed_goals_status_unread(env):
     t = env.tg.sent()[-1]["text"]
     assert "vm-test" in t and "自动审批：开启（总是允许）" in t
     env.bot.handle_update(msg("/nosuch"))
-    assert "Unknown command" in env.tg.sent()[-1]["text"]
+    assert "未知命令" in env.tg.sent()[-1]["text"]
 
 
 def test_files_command_downloads(env):
@@ -1158,10 +1160,10 @@ def test_auth_expiry_notified_once(env):
     env.bot.handle_update(msg("/status"))
     env.bot.handle_update(msg("/unread"))
     texts = env.tg.texts()
-    assert sum("cookies expired" in t for t in texts) == 1
+    assert sum("<b>muse.ai 登录已过期</b>" in t for t in texts) == 1
     env.bot.muse.connector = env.s.connect
     env.bot.handle_update(msg("/unread"))
-    assert any("works again" in t for t in env.tg.texts())
+    assert any("登录已恢复" in t for t in env.tg.texts())
 
 
 def test_turn_auth_error_shows_login_expired(env):
@@ -1180,8 +1182,94 @@ def test_turn_auth_error_shows_login_expired(env):
     env.bot.muse.connector = broken
     env.bot.handle_update(msg("hello"))
     texts = env.tg.texts()
-    assert any("login expired" in t for t in texts)
+    assert any("登录已过期" in t for t in texts)
     assert not any("timed out" in t for t in texts)
+
+
+def test_login_keeps_chatting_and_only_consumes_valid_cookie_message(env):
+    env.bot.handle_update(msg("/login"))
+    env.bot.handle_update(msg("帮我整理一下这周的周报"))
+    assert env.s.sent_texts == [(None, "帮我整理一下这周的周报")]
+    assert not env.tg.sent("deleteMessage")
+    env.bot.handle_update(msg("hatch_sess="))
+    assert not env.tg.sent("deleteMessage")
+    assert len(env.s.sent_texts) == 1
+    assert "登录信息无效" in env.tg.texts()[-1]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_cancelled_or_expired_login_cannot_forward_credentials(env, monkeypatch, cancel):
+    env.bot.handle_update(msg("/login"))
+    if cancel:
+        env.bot.handle_update(msg("/cancel"))
+    else:
+        deadline = env.bot.login_request[1]
+        monkeypatch.setattr(tgbot.time, "monotonic", lambda: deadline + 1)
+    env.bot.handle_update(msg("hatch_sess=fixture"))
+    assert not env.s.sent_texts and not env.tg.sent("deleteMessage")
+    assert not os.path.exists(cli.COOKIES_FILE)
+    assert "/login" in env.tg.texts()[-1]
+
+
+@pytest.mark.parametrize("filename", ["cookies.txt", "export.txt"])
+def test_login_document_and_regular_attachment(env, filename):
+    env.bot.handle_update(msg("/login"))
+    env.tg.files["notes"] = b"notes"
+    env.bot.handle_update(msg(document={"file_id": "notes", "file_name": "notes.txt"}))
+    assert len(env.s.sent_texts) == 1
+    env.tg.files["login"] = b"#HttpOnly_.muse.ai\tTRUE\t/\tTRUE\t0\thatch_sess\tfixture"
+    update = msg(document={"file_id": "login", "file_name": filename})
+    env.bot.handle_update(update)
+    assert len(env.s.sent_texts) == 1
+    assert env.tg.sent("deleteMessage") == [{"chat_id": OWNER, "message_id": update["message"]["message_id"]}]
+    assert "登录验证成功" in env.tg.texts()[-1]
+
+
+def test_missing_status_bubble_still_delivers_reply(env, monkeypatch):
+    call = env.tg.call
+
+    def fail_bubble(method, **params):
+        if method == "sendMessage" and params.get("text") == "⏳ 正在发送给 Muse…":
+            raise TelegramError(method, 503, "temporarily unavailable")
+        return call(method, **params)
+
+    monkeypatch.setattr(env.tg, "call", fail_bubble)
+    env.bot.handle_update(msg("你好"))
+    assert env.s.sent_texts == [(None, "你好")]
+    assert env.tg.texts()[-1] == "pong"
+    assert not env.tg.sent("editMessageText")
+
+
+def test_markup_expansion_preserves_formatting_and_all_text(env):
+    text = "**" + "<" * 2400 + "**"
+    env.bot.send_md(OWNER, text)
+    sent = env.tg.sent()[-1]
+    assert sent["parse_mode"] == "HTML" and sent["text"] == "<b>" + "&lt;" * 2400 + "</b>"
+    env.tg.html_fails = 1
+    env.bot.edit(OWNER, 1, text)
+    assert env.tg.sent("editMessageText")[-1]["text"] == "<" * 2400
+
+
+@pytest.mark.parametrize(("reply", "asks"), [
+    ("I fixed it. Let me know if you need anything else.", False),
+    ("You should install the update.", False),
+    ("请确认时间。\n\n时间已确认，任务已完成。", False),
+    ("如果你需要我帮忙，随时告诉我。", False),
+    ("需要我继续吗", True), ("要不要继续", True), ("已准备好。请确认后再继续。", True),
+])
+def test_only_closing_questions_show_answer_buttons(env, reply, asks):
+    env.s.reply = reply
+    env.bot.handle_update(msg("检查"))
+    assert ("👍 是" in env.tg.buttons()) == asks
+    assert reply in env.tg.texts()[-1]
+
+
+def test_sticker_and_cat_directory_explain_next_step(env):
+    env.bot.handle_update(msg(sticker={"file_id": "sticker"}))
+    assert "暂不支持贴纸" in env.tg.texts()[-1]
+    env.bot.handle_update(msg("/fs cat folder"))
+    assert "这是文件夹" in env.tg.texts()[-1]
+    assert not env.s.sent_texts
 
 
 def test_cookies_via_login(env):
@@ -1190,7 +1278,7 @@ def test_cookies_via_login(env):
     assert open(cli.COOKIES_FILE).read().strip() == "hatch_sess=abc; other=1"
     assert stat.S_IMODE(os.stat(cli.COOKIES_FILE).st_mode) == 0o600
     assert env.tg.sent("deleteMessage")
-    assert "working" in env.tg.sent()[-1]["text"]
+    assert "登录验证成功" in env.tg.sent()[-1]["text"]
 
 
 def test_poll_loop_survives_bad_update(env, monkeypatch):
@@ -1345,7 +1433,7 @@ def test_pairing_rejects_groups_and_partial_codes():
     assert _pair_with([group, partial]) is None
 
 
-# -- turn-end detection (regressions: 0.5.1 "Queued" forever) ---------------------------------
+# -- turn-end detection (regressions: 0.5.1 "已排队" forever) ---------------------------------
 def _wait_env(home):
     server = Server()
     assert server.add(None, "message.user", "hi")["seq"] == 101
@@ -1463,7 +1551,7 @@ def test_bot_fast_reply_turn_ends(env):
     env.bot.handle_update(msg("hi"))
     assert _t.time() - t0 < 3
     final = env.tg.sent("editMessageText")[-1]["text"]
-    assert final.startswith("Hi Boss") and "online" not in final and "Still running" not in final
+    assert final.startswith("Hi Boss") and "online" not in final and "任务已运行" not in final
     assert not env.bot.turns and not env.bot.workers
 
 
@@ -1472,7 +1560,7 @@ def test_question_turn_then_followup_is_delivered(env):
     not queued, and its own turn ends."""
     env.s.reply = "Boss muốn test foreground trước hay cài service luôn?"
     env.bot.handle_update(msg("set it up"))
-    assert "Muse is asking" in env.tg.sent("editMessageText")[-1]["text"]
+    assert "Muse 需要你回答" in env.tg.sent("editMessageText")[-1]["text"]
     assert env.tg.buttons()
     def fast(sid):    # the follow-up is answered before the bot subscribes
         if env.s.events[sid][-1]["event_name"] == "message.user":
@@ -1484,26 +1572,26 @@ def test_question_turn_then_followup_is_delivered(env):
     env.bot.handle_update(msg("hi"))
     assert _t.time() - t0 < 3
     assert [t for _s, t in env.s.sent_texts] == ["set it up", "hi"]
-    assert not any("Queued" in (t or "") for t in env.tg.texts())
+    assert not any("已排队" in (t or "") for t in env.tg.texts())
     assert env.tg.sent("editMessageText")[-1]["text"] == "Hi Boss."
     assert not env.bot.turns
 
 
 def test_finished_turn_still_cleaning_up_does_not_say_queued(env):
-    """0.5.1 said "Queued" while the worker was still sending files of a turn
+    """0.5.1 said "已排队" while the worker was still sending files of a turn
     that had already ended."""
     t = tgbot.Turn(env.bot, OWNER, None, "main chat")
     t.finished = True
     env.bot.turns[OWNER] = t
     env.bot.workers[OWNER] = object()
     env.bot.handle_update(msg("next"))
-    assert not any("Queued" in (x or "") for x in env.tg.texts())
+    assert not any("已排队" in (x or "") for x in env.tg.texts())
     assert [j[:2] for j in env.bot.queues[OWNER]] == [("text", "next")]
 
 
 def test_queue_self_heals_when_server_says_idle(env):
     """A turn the bot still thinks is running is asked to re-check the server;
-    when it ends, the new message goes out with no "Queued" notice."""
+    when it ends, the new message goes out with no "已排队" notice."""
     import threading
     t = tgbot.Turn(env.bot, OWNER, None, "main chat")
     env.bot.turns[OWNER] = t
@@ -1518,7 +1606,7 @@ def test_queue_self_heals_when_server_says_idle(env):
     env.bot.handle_update(msg("Bạn là models gì"))
     th.join(2)
     assert t.finished
-    assert not any("Queued" in (x or "") for x in env.tg.texts())
+    assert not any("已排队" in (x or "") for x in env.tg.texts())
 
 
 def test_queue_notice_when_muse_really_busy(env):
@@ -1527,7 +1615,7 @@ def test_queue_notice_when_muse_really_busy(env):
     env.bot.workers[OWNER] = object()
     env.bot.handle_update(msg("second"))
     assert t.recheck_requested                   # it asked for a server re-check first
-    assert "Queued" in env.tg.sent()[-1]["text"]
+    assert "已排队" in env.tg.sent()[-1]["text"]
 
 
 def test_threaded_stuck_turn_is_rescued_by_next_message(home, monkeypatch):
@@ -1566,7 +1654,7 @@ def test_threaded_stuck_turn_is_rescued_by_next_message(home, monkeypatch):
     assert [t for _s, t in server.sent_texts] == ["hi", "Bạn là models gì"]
     finals = [p["text"] for p in tg.sent("editMessageText") if "⏳" not in p["text"]]
     assert "Hi Boss." in finals and "I am Muse." in finals
-    assert not any("Queued" in (x or "") for x in tg.texts())
+    assert not any("已排队" in (x or "") for x in tg.texts())
 
 
 def test_turn_logging_is_useful_and_short(env, caplog):
@@ -1584,7 +1672,7 @@ def test_turn_logging_is_useful_and_short(env, caplog):
 def test_status_shows_server_task_state(env):
     env.s.script = lambda sid: [ts("completed")]
     env.bot.handle_update(msg("/status"))
-    assert "completed" in env.tg.sent()[-1]["text"]
+    assert "已完成" in env.tg.sent()[-1]["text"]
 
 
 def test_resubscribed_stream_does_not_duplicate_text(env):
@@ -1644,7 +1732,7 @@ def test_keepalives_do_not_feed_the_watchdog(home):
 
 def test_online_status_label():
     ev_ = json.loads(_online())
-    assert tgbot.status_from_event(ev_) == "⏳ Muse is wrapping up…"
+    assert tgbot.status_from_event(ev_) == "⏳ Muse 正在收尾…"
 
 
 def test_upload_failure_is_reported_not_silent(env):
@@ -1653,7 +1741,7 @@ def test_upload_failure_is_reported_not_silent(env):
     env.bot.muse.fs = boom
     env.tg.files["F9"] = b"x" * 70000
     env.bot.handle_update(msg(document={"file_id": "F9", "file_name": "big.bin"}))
-    assert "Upload to System Files failed" in env.tg.sent()[-1]["text"]
+    assert "上传到系统文件失败" in env.tg.sent()[-1]["text"]
     assert not env.s.sent_texts
 
 
@@ -1736,7 +1824,7 @@ def test_image_only_turn_and_question_buttons_after_it(env):
     env.s.script = script
     env.bot.handle_update(msg("duck"))
     assert len(env.tg.docs) == 1
-    assert env.tg.texts()[-1].startswith("Bạn có muốn") and "Muse is asking" in env.tg.texts()[-1]
+    assert env.tg.texts()[-1].startswith("Bạn có muốn") and "Muse 需要你回答" in env.tg.texts()[-1]
     assert env.tg.buttons()
 
 
@@ -1756,7 +1844,7 @@ def test_media_download_failure_sends_a_notice(env):
     env.s.script = image_turn_script(env)
     env.bot.handle_update(msg("duck"))
     assert not env.tg.docs
-    notice = [t for t in env.tg.texts() if t and "could not fetch" in t]
+    notice = [t for t in env.tg.texts() if t and "无法下载" in t]
     assert len(notice) == 1 and "Ảnh vịt con" in notice[0]
     assert "Một chú vịt con" in env.tg.texts()[-1]          # the turn still finishes
 
@@ -1767,7 +1855,7 @@ def test_monitor_download_failure_notice_once(env):
     presentation(env.s, None, label="Report chart", path="sandbox://workspace/c.png", mime="image/png")
     env.bot.check_background(None)
     env.bot.check_background(None)
-    assert sum("could not fetch" in (t or "") for t in env.tg.texts()) == 1
+    assert sum("无法下载" in (t or "") for t in env.tg.texts()) == 1
 
 
 def test_media_kinds_and_size_limits(env):
@@ -1784,7 +1872,7 @@ def test_media_kinds_and_size_limits(env):
     presentation(env.s, None, path="sandbox://workspace/clip.mp4", label="Clip", mime="video/mp4",
                  kind="video", byte_len=1000)
     env.bot.check_background(None)
-    assert any("too big for Telegram" in (t or "") and "Big video" in t for t in env.tg.texts())
+    assert any("超过 Telegram 的大小限制" in (t or "") and "Big video" in t for t in env.tg.texts())
     assert [(d["name"], d["kind"]) for d in env.tg.docs] == [("clip.mp4", "video")]
 
 
@@ -1824,9 +1912,9 @@ def test_app_status_with_emoji_is_shown_live(env):
         lambda: env.s.add(None, "message.assistant", "pong"), ts("completed")]
     env.bot.handle_update(msg("go"))
     texts = env.tg.texts()
-    assert any(t.startswith("⏳ Muse is working · ") for t in texts)
-    assert any(t.startswith("🦆 Updating plan · ") for t in texts)
-    assert any(t.startswith("🎨 Creating image · ") for t in texts)
+    assert any(t.startswith("⏳ Muse 正在处理 · ") for t in texts)
+    assert any(t.startswith("🦆 正在更新计划 · ") for t in texts)
+    assert any(t.startswith("🎨 正在生成图片 · ") for t in texts)
     # the app's status wins over our derived tool label
     assert not any(t.startswith("🔧") for t in texts)
     assert env.tg.sent("editMessageText")[-1]["text"] == "pong"
@@ -1845,8 +1933,8 @@ def test_app_status_helper():
     assert tgbot.app_status({"activity_code": "working", "activity_emoji": "🦆",
                              "activity_text": "Planning ducks"}) == "🦆 Planning ducks"
     assert tgbot.app_status({"activity_code": "responding", "activity_text": "is responding"}) \
-        == "⏳ Muse is responding"
-    assert tgbot.app_status({"activity_code": "online", "activity_text": "online"}) == "⏳ Muse is wrapping up…"
+        == "⏳ Muse 正在回复"
+    assert tgbot.app_status({"activity_code": "online", "activity_text": "online"}) == "⏳ Muse 正在收尾…"
     assert tgbot.app_status({"activity_code": "working"}) is None
 
 
@@ -1874,7 +1962,7 @@ def test_no_stale_status_bubble(env):
     env.s.script = lambda sid: [ts("completed"), ts("running"), _agent_status("Thinking", "🤔"),
                                 lambda: env.s.add(None, "message.assistant", "answer"), ts("completed")]
     env.bot.handle_update(msg("q"))
-    assert env.tg.sent()[0]["text"] == "⏳ Sending to Muse…"
+    assert env.tg.sent()[0]["text"] == "⏳ 正在发送给 Muse…"
     assert len(env.tg.messages) == 1               # one bubble, no extra status/ping messages
     (mid,) = env.tg.messages
     assert _last_text_of(env.tg, mid) == "answer"
@@ -1889,7 +1977,7 @@ def test_image_first_turn_deletes_the_status_bubble(env):
     env.s.script = script
     env.bot.handle_update(msg("duck"))
     deleted = [p for m, p in env.tg.calls if m == "deleteMessage"]
-    bubble_id = min(env.tg.messages)          # the "⏳ Sending to Muse…" bubble
+    bubble_id = min(env.tg.messages)          # the "⏳ 正在发送给 Muse…" bubble
     assert len(deleted) == 1 and deleted[0]["message_id"] == bubble_id
     assert [d["kind"] for d in env.tg.docs] == ["photo"]
 
@@ -1932,7 +2020,7 @@ def test_replayed_online_before_the_turn_is_not_shown(env):
                                 lambda: env.s.add(None, "message.assistant", "ok"), ts("completed")]
     env.bot.handle_update(msg("go"))
     statuses = [t for t in env.tg.texts() if " · " in (t or "")]
-    assert statuses and not any("wrapping up" in t for t in statuses[:1])
+    assert statuses and not any("正在收尾" in t for t in statuses[:1])
     assert any(t.startswith("🦆 Planning ducks") for t in statuses)
 
 
@@ -2310,7 +2398,7 @@ def test_drop_in_a_text_turn_keeps_the_status_bubble(shared_env):
     env.bot.handle_update(msg("hi"))
     _no_warning(env.tg)
     first_bubble = env.tg.sent("sendMessage")[0]
-    assert "Sending to Muse" in first_bubble["text"]
+    assert "正在发送给 Muse" in first_bubble["text"]
     assert len(env.tg.sent("sendMessage")) == 1              # no extra message: same bubble
     assert env.tg.sent("editMessageText")[-1]["text"] == "Hello there."
 
@@ -2415,12 +2503,12 @@ def test_prolonged_outage_notifies_once_then_reconnected_once(home):
     for _ in range(10):                 # still down past DOWN_NOTICE: one notice, not ten
         with pytest.raises(ConnectionError):
             muse.live()
-    downs = [t for t in tg.texts() if "Can't reach Muse" in t]
+    downs = [t for t in tg.texts() if "暂时无法连接 Muse" in t]
     assert len(downs) == 1
     state["up"] = True
     muse.live()
     muse.live()
-    ups = [t for t in tg.texts() if "Reconnected" in t]
+    ups = [t for t in tg.texts() if "已重新连接 Muse" in t]
     assert len(ups) == 1 and len(tg.texts()) == 2
     # a later blip that recovers at once stays silent
     SharedGW.opened[-1].dead = ConnectionError("blip")
@@ -2439,7 +2527,7 @@ def test_failed_reconnects_in_a_row_also_notify_once(home):
     for _ in range(6):
         with pytest.raises(ConnectionError):
             muse.live()
-    assert len([t for t in tg.texts() if "Can't reach Muse" in t]) == 1
+    assert len([t for t in tg.texts() if "暂时无法连接 Muse" in t]) == 1
 
 
 # -- review fixes for the allow_once fallback (0.6.0) -----------------------------------------
@@ -2459,7 +2547,7 @@ def test_turn_needs_approval_buttons_match_offered_options(env):
     env.s.approvals = [NO_FOREVER]
     env.s.script = lambda sid: [ts("running"), snapshot(NO_FOREVER)]
     env.bot.handle_update(msg("clone the repo"))      # fallback off: the turn stops for a human
-    assert "🔐 Approval" in env.tg.sent("editMessageText")[-1]["text"]
+    assert "🔐 待审批" in env.tg.sent("editMessageText")[-1]["text"]
     assert "✅ 仅这一次" in env.tg.buttons() and "✅ 总是允许" not in env.tg.buttons()
 
 
@@ -2470,4 +2558,4 @@ def test_turn_note_names_kind_and_scope(env):
                                 lambda: env.s.add(sid, "message.assistant", "cloned"), ts("completed")]
     env.bot.handle_update(msg("clone the repo"))
     final = env.tg.sent("editMessageText")[-1]["text"]
-    assert "auto-approved (once): Share info with github.com [network_access github.com]" in final
+    assert "已自动审批（仅这一次）：Share info with github.com [network_access github.com]" in final

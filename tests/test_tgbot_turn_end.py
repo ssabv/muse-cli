@@ -163,7 +163,7 @@ def test_send_media_failure_releases_claim_for_retry(env):
     r = {"path": "/tmp/x.png", "byte_len": 10, "mime": "image/png"}
     env.s.download_error = True
     assert env.bot.send_media(OWNER, None, 1, r) is True
-    assert any("could not fetch" in (t or "") for t in env.tg.texts())
+    assert any("无法下载" in (t or "") for t in env.tg.texts())
     assert env.bot.media_sent(OWNER, None, 1, r) is False
     env.s.download_error = False
     assert env.bot.send_media(OWNER, None, 1, r) is True

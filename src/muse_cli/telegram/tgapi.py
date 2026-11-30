@@ -48,7 +48,7 @@ class TelegramAPI:
 
     def __init__(self, token, base=API, session=None):
         if not token or not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", token.strip()):
-            raise ValueError("that does not look like a bot token (expected 123456:ABC...)")
+            raise ValueError("机器人令牌格式无效，应为数字 ID、冒号和令牌正文。")
         self.token = token.strip()
         self.base = base
         self._injected = session          # tests inject a fake session
@@ -141,14 +141,14 @@ class TelegramAPI:
         """Bytes of a file the user sent (getFile, then the file URL)."""
         f = self.call("getFile", file_id=file_id)
         if (f.get("file_size") or 0) > limit:
-            raise ValueError(f"file is {f['file_size']} bytes; bots can only fetch {limit}")
+            raise ValueError(f"文件大小为 {f['file_size']} 字节，机器人最多可下载 {limit} 字节。")
         url = f"{self.base}/file/bot{self.token}/{f['file_path']}"
         try:
             r = self._http().get(url, timeout=120)
         except Exception as e:  # noqa: BLE001
             raise ConnectionError(f"telegram file download: {self._redact(e)}") from None
         if r.status_code != 200:
-            raise TelegramError("file", r.status_code, "download failed")
+            raise TelegramError("file", r.status_code, "下载失败")
         return r.content, f.get("file_path")
 
 

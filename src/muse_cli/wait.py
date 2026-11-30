@@ -533,11 +533,11 @@ def replies_after(events, after_seq, upto=None):
 _WAIT_PHRASES = [
     # Vietnamese
     "chờ boss", "chờ bạn", "tôi chờ", "mình chờ", "đợi boss", "đợi bạn", "boss muốn",
-    "bạn muốn", "boss có muốn", "bạn có muốn", "trước khi tiếp tục", "trước khi làm tiếp",
+    "boss có muốn", "bạn có muốn", "trước khi tiếp tục", "trước khi làm tiếp",
     "boss xác nhận", "bạn xác nhận", "cần boss", "cần bạn", "boss quyết", "bạn quyết",
     "hay không?", "được không?", "nhé?",
     # English
-    "should i", "do you want", "would you like", "waiting for your", "let me know if",
+    "should i", "do you want", "would you like", "waiting for your",
     "let me know whether", "please confirm", "can you confirm", "before i continue",
     "before i proceed", "shall i", "which do you prefer", "your call",
 ]
@@ -553,16 +553,22 @@ def needs_input_reason(text):
     t = clean_text(text or "")
     if not t:
         return None
-    low = t.lower()
     if _GATE_RE.search(t):
         return "gate/policy question"
     if _SAFETY_RE.search(t):
         return "stopped by a safety check"
+    # A question quoted in the body may already have been answered in the conclusion.
+    tail = t.rstrip(" \n*_`)\"'").strip()
+    if not tail:
+        return None
+    closing = re.split(r"[\n。！？]|(?<=[.!?])\s+", tail.rstrip("。！？").lower())[-1].strip()
+    if re.search(r"(?:^|[，,：:；;])\s*(?:请(?:你)?确认|要不要|是否需要我)|"
+                 r"(?:需要我|要我|可以).{0,48}吗[。！.!]?$", closing):
+        return "waiting for confirmation"
     for ph in _WAIT_PHRASES:
-        if ph in low:
+        if re.search(r"(?<!\w)" + re.escape(ph) + r"(?!\w)", closing):
             return f"waiting phrase: {ph!r}"
-    tail = t.rstrip(" \n*_`)\"'").splitlines()[-1] if t.strip() else ""
-    if tail.rstrip().endswith("?") or tail.rstrip().endswith("？"):
+    if tail.endswith(("?", "？")):
         return "ends with a question"
     return None
 

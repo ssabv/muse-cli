@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# muse-cli installer: CLI (from the thoitiettxl-cyber fork, via uv) + agent skill.
+# muse-cli installer: CLI (from the zh-cn branch, via uv) + agent skill.
 # No browser needed afterwards. Never installs from PyPI or upstream.
-# Usage: curl -fsSL https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main/install.sh | bash
-#   no curl yet: wget -qO- https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main/install.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash
+#   no curl yet: wget -qO- https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash
 set -u
 
-REPO_URL="${MUSE_CLI_REPO:-https://github.com/thoitiettxl-cyber/muse-cli.git}"
-RAW_URL="${MUSE_CLI_RAW:-https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main}"
+REPO_URL="${MUSE_CLI_REPO:-https://github.com/ssabv/muse-cli.git@zh-cn}"
+RAW_URL="${MUSE_CLI_RAW:-https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn}"
 # Skill target: MUSE_CLI_SKILLS wins; on a Grok Bot box use the shared skill
 # folder every assistant can read; otherwise the generic agents path.
 GROKBOT_WORKFLOWS="/home/box/agent-data/workflows"
@@ -180,7 +180,7 @@ echo "      hatch_sess=VALUE; other_name=other_value"
 echo "    chmod 600 ~/.config/muse-cli/cookies.txt"
 echo "    $BIN_NAME status"
 echo
-echo "Full write-up: https://github.com/thoitiettxl-cyber/muse-cli#log-in-once"
+echo "Full write-up: https://github.com/ssabv/muse-cli/tree/zh-cn#log-in-once"
 echo
 echo "Updates: in a terminal, $BIN_NAME notices a newer version on the fork's main once a day."
 echo "Upgrade with: $BIN_NAME update"

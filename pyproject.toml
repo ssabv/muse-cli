@@ -59,12 +59,12 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/thoitiettxl-cyber/muse-cli"
-Documentation = "https://github.com/thoitiettxl-cyber/muse-cli#readme"
-Repository = "https://github.com/thoitiettxl-cyber/muse-cli"
-Issues = "https://github.com/thoitiettxl-cyber/muse-cli/issues"
-Changelog = "https://github.com/thoitiettxl-cyber/muse-cli/releases"
-"Protocol Notes" = "https://github.com/thoitiettxl-cyber/muse-cli/blob/main/docs/PROTOCOL.md"
+Homepage = "https://github.com/ssabv/muse-cli"
+Documentation = "https://github.com/ssabv/muse-cli/tree/zh-cn#readme"
+Repository = "https://github.com/ssabv/muse-cli"
+Issues = "https://github.com/ssabv/muse-cli/issues"
+Changelog = "https://github.com/ssabv/muse-cli/releases"
+"Protocol Notes" = "https://github.com/ssabv/muse-cli/blob/zh-cn/docs/PROTOCOL.md"
 
 [project.scripts]
 muse-cli = "muse_cli.cli:main"

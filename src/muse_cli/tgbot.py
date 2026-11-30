@@ -64,55 +64,58 @@ CLAIM_CHAIN_MAX = 3           # claim takeovers followed before taking over anyw
 QUEUE_RECHECK = 8            # a new message waits this long for a re-checked turn to end
 
 COMMANDS = [
-    ("help", "what the bot can do"),
-    ("status", "what Muse is doing, identity, VM"),
-    ("stop", "stop Muse's current turn"),
-    ("chats", "open another conversation"),
-    ("main", "switch to the main chat"),
-    ("new", "start a side chat: /new [title]"),
-    ("history", "last messages: /history [N]"),
-    ("unread", "unread counts"),
-    ("approvals", "pending approvals with buttons"),
-    ("autoapprove", "on | off | status (default on) · once on | off | status"),
-    ("watch", "on | off: forward live tool/progress events"),
-    ("files", "recent files Muse made, as buttons"),
-    ("fs", "System Files: ls tree cat get find stat mkdir mv rm"),
-    ("feed", "your feed"),
-    ("goals", "goals; /goal <id> for one"),
-    ("goal", "one goal: /goal <id>"),
-    ("ideas", "idea cards with Execute buttons"),
-    ("usage", "plan usage and reset time"),
-    ("rename", "rename this side chat: /rename <title>"),
-    ("pin", "pin this side chat"),
-    ("unpin", "unpin this side chat"),
-    ("archive", "archive this side chat"),
-    ("unarchive", "unarchive this side chat"),
-    ("delete", "delete this side chat (asks first)"),
-    ("profile", "show / switch muse-cli profile"),
-    ("wake", "wake the VM"),
-    ("login", "replace the muse.ai cookies (owner)"),
-    ("update", "upgrade muse-cli and restart (owner)"),
-    ("raw", "raw gateway call: /raw <method> [json] (owner)"),
+    ("help", "查看机器人命令"),
+    ("status", "查看 Muse 状态、身份和虚拟机信息"),
+    ("stop", "停止 Muse 当前任务"),
+    ("chats", "打开其他聊天"),
+    ("main", "切换到主聊天"),
+    ("new", "新建分支聊天 · /new [标题]"),
+    ("history", "查看最近消息 · /history [条数]"),
+    ("unread", "查看未读消息数"),
+    ("approvals", "查看并处理待审批请求"),
+    ("autoapprove", "自动审批（默认开启）· on | off | status · once on | off | status"),
+    ("watch", "转发工具和任务进度 · on | off"),
+    ("files", "下载 Muse 最近生成的文件"),
+    ("fs", "系统文件 · ls tree cat get find stat mkdir mv rm"),
+    ("feed", "查看动态"),
+    ("goals", "查看所有目标"),
+    ("goal", "查看某个目标 · /goal <ID>"),
+    ("ideas", "查看和执行点子"),
+    ("usage", "查看套餐用量和重置时间"),
+    ("rename", "重命名当前分支聊天 · /rename <标题>"),
+    ("pin", "置顶当前分支聊天"),
+    ("unpin", "取消置顶当前分支聊天"),
+    ("archive", "归档当前分支聊天"),
+    ("unarchive", "取消归档当前分支聊天"),
+    ("delete", "删除当前分支聊天（需确认）"),
+    ("profile", "查看或切换配置"),
+    ("wake", "唤醒虚拟机"),
+    ("login", "更新 muse.ai 登录 Cookie（仅所有者）"),
+    ("update", "更新 muse-cli 并重启（仅所有者）"),
+    ("raw", "直接调用网关 · /raw <方法> [JSON]（仅所有者）"),
 ]
 
-HELP = """<b>Muse on Telegram</b>
-Type anything to talk to Muse in the current conversation. Send a photo or file to put it in Muse's System Files (<code>telegram-inbox/</code>) and tell Muse about it.
+HELP = """<b>Telegram 上的 Muse</b>
+直接发消息即可在当前会话和 Muse 聊天。发送照片或文件会保存到 Muse 的系统文件目录 <code>telegram-inbox/</code>，并通知 Muse。
 
-<b>Conversation</b>
-/chats open another chat · /main · /new [title]
-/history [N] · /unread · /stop
-/rename &lt;title&gt; · /pin · /unpin · /archive · /unarchive · /delete
+<b>会话</b>
+/chats 切换聊天 · /main 回到主聊天 · /new [标题] 新建聊天
+/history [条数] 历史消息 · /unread 未读消息数 · /stop 停止当前任务
+/rename &lt;标题&gt; 重命名 · /pin 置顶 · /unpin 取消置顶 · /archive 归档 · /unarchive 取消归档 · /delete 删除
 
 <b>Muse</b>
-/status · /approvals · /autoapprove on|off · /watch on|off
-/files · /feed · /goals · /goal &lt;id&gt; · /ideas · /usage · /wake
+/status 查看状态 · /approvals 处理待审批请求
+/autoapprove on|off|status 管理自动审批
+/autoapprove once on|off|status 管理仅本次允许的备用选项
+/watch on|off 开关实时进度转发
+/files 最近文件 · /feed 动态 · /goals 目标列表 · /goal &lt;ID&gt; 目标详情 · /ideas 点子 · /usage 套餐用量 · /wake 唤醒虚拟机
 
-<b>System Files</b>
-/fs ls [path] · /fs tree [path] [depth] · /fs cat &lt;path&gt; · /fs get &lt;path&gt;
-/fs find &lt;name&gt; · /fs stat &lt;path&gt; · /fs mkdir &lt;path&gt; · /fs mv &lt;src&gt; &lt;dst&gt; · /fs rm [-r] &lt;path&gt;
+<b>系统文件</b>
+/fs ls [路径] · /fs tree [路径] [深度] · /fs cat &lt;路径&gt; · /fs get &lt;路径&gt;
+/fs find &lt;名称&gt; · /fs stat &lt;路径&gt; · /fs mkdir &lt;路径&gt; · /fs mv &lt;源路径&gt; &lt;目标路径&gt; · /fs rm [-r] &lt;路径&gt;
 
-<b>Admin</b>
-/profile · /login (new cookies) · /update · /raw &lt;method&gt; [json]"""
+<b>管理</b>
+/profile 切换配置 · /login 更新登录 Cookie · /update 更新并重启 · /raw &lt;方法&gt; [JSON] 直接调用网关"""
 
 
 # -- files ------------------------------------------------------------------------
@@ -1047,7 +1050,7 @@ class Bot:
         entry = self.callbacks.get(data[2:]) if data.startswith("c:") else None
         try:
             self.api.call("answerCallbackQuery", callback_query_id=cq["id"],
-                          text=None if entry else "This button expired; run the command again.")
+                          text=None if entry else "这个按钮已过期，请重新运行命令。")
         except Exception as e:  # noqa: BLE001
             log.debug("answerCallbackQuery: %s", e)
         if not entry:
@@ -1707,16 +1710,15 @@ class Bot:
         return t
 
     def approval_row(self, d, resume=(None, None, None)):
-        """Buttons for the choices Muse offers: Always allow (or Allow once
-        when there is no forever option) and Deny."""
+        """Offer allow_always (or allow_once when unavailable) and deny."""
         from .wait import ONCE, offers_once
         aid = d["approval_id"]
         row = []
         if offers_forever(d):
-            row.append(button("✅ Always allow", self.cb("decide", aid, FOREVER, *resume)))
+            row.append(button("✅ 总是允许", self.cb("decide", aid, FOREVER, *resume)))
         elif offers_once(d):
-            row.append(button("✅ Allow once", self.cb("decide", aid, ONCE, *resume)))
-        row.append(button("❌ Deny", self.cb("decide", aid, "deny", *resume)))
+            row.append(button("✅ 仅这一次", self.cb("decide", aid, ONCE, *resume)))
+        row.append(button("❌ 拒绝", self.cb("decide", aid, "deny", *resume)))
         return row
 
     def approval_markup(self, d, resume=(None, None, None)):
@@ -1839,25 +1841,25 @@ class Bot:
             st = cli.status_data(g)
         try:
             with self.muse.gw() as g:
-                server = cli.task_state(g, cs["session_id"]) or "unknown"
+                server = cli.task_state(g, cs["session_id"]) or "未知"
         except (GatewayError, TimeoutError, ConnectionError, OSError) as e:
-            server = f"unknown ({str(e)[:80]})"
+            server = f"未知（{str(e)[:80]}）"
         ident = st.get("identity") if isinstance(st.get("identity"), dict) else {}
         name = ident.get("name") or ident.get("display_name") or ident.get("assistant_name")
         turn = self.active_turn(chat_id)
-        here = esc(cs["title"]) + (f" (<code>{esc(cs['session_id'])}</code>)" if cs["session_id"] else "")
+        here = f"{esc(cs['title'])}（<code>{esc(cs['session_id'])}</code>）" if cs["session_id"] else "主聊天"
         now = (f"{esc(turn.status)} · {fmt_secs(self.clock() - turn.started)}" if turn
-               else "idle (no turn from this chat)")
+               else "空闲（本聊天暂无任务）")
         lines = [f"<b>Muse</b>{' · ' + esc(name) if name else ''}",
-                 f"VM: <code>{esc(st.get('vm_id'))}</code> · chats: {st.get('sessions')}",
-                 f"Unread: <code>{esc(json.dumps(st.get('unread'), ensure_ascii=False)[:200])}</code>",
-                 f"Here: {here}",
-                 f"Now: {now}",
-                 f"Muse task here (server): <code>{esc(server)}</code>",
-                 f"Profile: <code>{esc(self.profile)}</code> · auto-approve: "
-                 f"{'on (always)' if self.auto_approve else 'off'} · allow-once fallback: "
-                 f"{'on' if self.auto_allow_once else 'off'} · watch: "
-                 f"{'on' if self.state.get('watch') else 'off'}",
+                 f"虚拟机：<code>{esc(st.get('vm_id'))}</code> · 聊天数：{st.get('sessions')}",
+                 f"未读：<code>{esc(json.dumps(st.get('unread'), ensure_ascii=False)[:200])}</code>",
+                 f"当前聊天：{here}",
+                 f"当前状态：{now}",
+                 f"Muse 任务（服务端）：<code>{esc(server)}</code>",
+                 f"配置：<code>{esc(self.profile)}</code> · 自动审批："
+                 f"{'开启（总是允许）' if self.auto_approve else '关闭'} · 备用选项「仅这一次」："
+                 f"{'开启' if self.auto_allow_once else '关闭'} · 进度转发："
+                 f"{'开启' if self.state.get('watch') else '关闭'}",
                  f"muse-cli {esc(__version__)}"]
         if ident.get("tagline") or ident.get("vibe"):
             lines.insert(1, f"<i>{esc(str(ident.get('tagline') or ident.get('vibe'))[:300])}</i>")
@@ -1865,7 +1867,7 @@ class Bot:
 
     def cmd_main(self, chat_id, arg, **_):
         self.set_chat(chat_id, None, "main chat")
-        self.send(chat_id, "💬 Now in: <b>main chat</b>")
+        self.send(chat_id, "💬 已切换到<b>主聊天</b>。")
 
     def cmd_new(self, chat_id, arg, **_):
         with self.muse.gw() as g:
@@ -1891,19 +1893,19 @@ class Bot:
         cur = self.chat_state(chat_id)["session_id"]
         pages = max(1, (len(rows) + CHATS_PAGE - 1) // CHATS_PAGE)
         page = max(0, min(page, pages - 1))
-        btns = [[button("💬 main chat" + (" ✓" if not cur else ""), self.cb("open", None, "main chat"))]]
+        btns = [[button("💬 主聊天" + (" ✓" if not cur else ""), self.cb("open", None, "main chat"))]]
         for r in rows[page * CHATS_PAGE:(page + 1) * CHATS_PAGE]:
-            label = ("📌 " if r["pinned"] else "") + (r["title"] or "untitled")
+            label = ("📌 " if r["pinned"] else "") + (r["title"] or "未命名")
             if r["session_id"] == cur:
                 label += " ✓"
             btns.append([button(label, self.cb("open", r["session_id"], r["title"] or "untitled"))])
         nav = []
         if page > 0:
-            nav.append(button("◀ Prev", self.cb("chats_page", page - 1)))
+            nav.append(button("◀ 上一页", self.cb("chats_page", page - 1)))
         if page < pages - 1:
-            nav.append(button("Next ▶", self.cb("chats_page", page + 1)))
+            nav.append(button("下一页 ▶", self.cb("chats_page", page + 1)))
         btns.append(nav)
-        text = f"Your chats ({len(rows)} side chats, page {page + 1}/{pages}). Tap one to open it."
+        text = f"共 {len(rows)} 个分支聊天，第 {page + 1}/{pages} 页。点击打开聊天。"
         if mid:
             self.edit(chat_id, mid, text, keyboard(btns), html=False)
         else:
@@ -1914,7 +1916,7 @@ class Bot:
 
     def cb_open(self, chat_id, mid, session_id, title):
         self.set_chat(chat_id, session_id, title)
-        self.send(chat_id, f"💬 Now in: <b>{esc(title)}</b>")
+        self.send(chat_id, f"💬 已切换到<b>{esc(title) if session_id else '主聊天'}</b>。")
         self.cmd_history(chat_id, "3")
 
     def cmd_history(self, chat_id, arg, **_):
@@ -1979,8 +1981,8 @@ class Bot:
         cs = self._current_thread(chat_id)
         if cs:
             self.send(chat_id, f"Delete side chat <b>{esc(cs['title'])}</b> for good?",
-                      keyboard([[button("🗑 Yes, delete", self.cb("delete", cs["session_id"])),
-                                 button("Cancel", self.cb("noop"))]]))
+                      keyboard([[button("🗑 确认删除", self.cb("delete", cs["session_id"])),
+                                 button("取消", self.cb("noop"))]]))
 
     def cb_delete(self, chat_id, mid, session_id):
         with self.muse.gw() as g:
@@ -1997,21 +1999,21 @@ class Bot:
         with self.muse.gw() as g:
             _r, pend = cli._pending(g)
         if not pend:
-            return self.send(chat_id, "No pending approvals. Auto-approve is "
-                             + ("on (always)." if self.auto_approve else "off."))
+            return self.send(chat_id, "没有待审批请求。"
+                             + ("自动审批已开启（总是允许）。" if self.auto_approve else "自动审批已关闭。"))
         for a in pend:
             d = describe_approval(a)
             self.send(chat_id, self.approval_text(d), self.approval_markup(d))
         if len(pend) > 1:
-            self.send(chat_id, "Or decide them all:",
-                      keyboard([[button("✅ Always allow all", self.cb("approve_all"))]]))
+            self.send(chat_id, "也可以批量处理：",
+                      keyboard([[button("✅ 全部设为总是允许", self.cb("approve_all"))]]))
 
     def cmd_autoapprove(self, chat_id, arg, **_):
         a = arg.strip().lower()
         parts = a.split()
         if parts and parts[0] == "once":
             if len(parts) > 2:
-                return self.send(chat_id, "Usage: /autoapprove once on|off|status")
+                return self.send(chat_id, "用法：/autoapprove once on|off|status")
             if len(parts) == 1 or parts[1] == "status":
                 pass
             elif parts[1] in ("on", "off"):
@@ -2024,13 +2026,12 @@ class Bot:
                 cli.save_config(cfg)
                 self.muse.reload()
             else:
-                return self.send(chat_id, "Usage: /autoapprove once on|off|status")
-            self.send(chat_id, "Auto-allow-once is <b>" + ("on" if self.auto_allow_once else "off") +
-                               "</b>: approvals with no forever option " +
-                               ("are decided with allow_once when auto-approve is on."
-                                if self.auto_allow_once else
-                                "are left for a human (exit 4 / needs_approval).") +
-                               " Auto-approve is <b>" + ("on" if self.auto_approve else "off") + "</b>.")
+                return self.send(chat_id, "用法：/autoapprove once on|off|status")
+            self.send(chat_id, (
+                "备用选项「仅这一次」已<b>开启</b>。自动审批开启时，没有「总是允许」选项的请求会尝试仅允许一次。"
+                if self.auto_allow_once else
+                "备用选项「仅这一次」已<b>关闭</b>。没有「总是允许」选项的请求需手动处理。"
+            ) + ("自动审批已<b>开启</b>。" if self.auto_approve else "自动审批已<b>关闭</b>。"))
             return
         if a in ("on", "always", "off"):
             on = a != "off"
@@ -2042,14 +2043,13 @@ class Bot:
             cli.save_config(cfg)
             self.muse.reload()
         elif a not in ("", "status"):
-            return self.send(chat_id, "Usage: /autoapprove on|off|status")
+            return self.send(chat_id, "用法：/autoapprove on|off|status")
         if self.auto_approve:
-            self.send(chat_id, "✅ Auto-approve is <b>on</b>: every approval gets Muse's forever "
-                               "choice (allow_always), so Muse never blocks." +
-                               (" Approvals with no forever option fall back to allow_once."
+            self.send(chat_id, "✅ 自动审批已<b>开启</b>，会优先选择「总是允许」。" +
+                               ("没有该选项时，会尝试「仅这一次」。"
                                 if self.auto_allow_once else ""))
         else:
-            self.send(chat_id, "Auto-approve is <b>off</b>: approvals come here with buttons.")
+            self.send(chat_id, "自动审批已<b>关闭</b>，审批请求会发到这里，请点按钮处理。")
 
     def cmd_watch(self, chat_id, arg, **_):
         a = arg.strip().lower()
@@ -2058,8 +2058,8 @@ class Bot:
                 self.state["watch"] = a == "on"
                 self.save_state()
         on = self.state.get("watch")
-        self.send(chat_id, "👀 Watch is " + ("<b>on</b>: live tool/progress events are forwarded, "
-                                             "batched every few seconds." if on else "<b>off</b>."))
+        self.send(chat_id, "👀 进度转发已<b>开启</b>，每隔几秒汇总发送工具和任务进度。"
+                  if on else "👀 进度转发已<b>关闭</b>。")
 
     def cmd_files(self, chat_id, arg, **_):
         cs = self.chat_state(chat_id)
@@ -2147,8 +2147,8 @@ class Bot:
             rec = bool(flags & {"-r", "-rf", "-R", "-fr"})
             what = " and everything in it" if rec else ""
             return self.send(chat_id, f"Delete <code>/{esc(norm(path))}</code>{what}?",
-                             keyboard([[button("🗑 Yes, delete", self.cb("fs_rm", norm(path), rec)),
-                                        button("Cancel", self.cb("noop"))]]))
+                             keyboard([[button("🗑 确认删除", self.cb("fs_rm", norm(path), rec)),
+                                        button("取消", self.cb("noop"))]]))
         self.send(chat_id, usage)
 
     def cb_fs_rm(self, chat_id, mid, path, recursive):
@@ -2194,7 +2194,7 @@ class Bot:
         for r in rows[:15]:
             self.send(chat_id, f"💡 <b>{esc(r['title'] or '(untitled)')}</b>"
                                + (f"\n<i>{esc(r['section'])}</i>" if r.get("section") else ""),
-                      keyboard([[button("▶️ Execute", self.cb("idea_exec", r["id"], r["title"]))]]),
+                      keyboard([[button("▶️ 执行", self.cb("idea_exec", r["id"], r["title"]))]]),
                       silent=True)
 
     def cb_idea_exec(self, chat_id, mid, idea_id, title):
@@ -2219,7 +2219,7 @@ class Bot:
 
     def cmd_profile(self, chat_id, arg, **_):
         rows = cli.list_profiles()
-        btns = [[button(("✓ " if r["active"] else "") + r["name"] + ("" if r["cookies"] else " (no cookies)"),
+        btns = [[button(("✓ " if r["active"] else "") + r["name"] + ("" if r["cookies"] else "（未登录）"),
                         self.cb("profile", r["name"]))] for r in rows]
         self.send(chat_id, f"Active profile: <b>{esc(self.profile)}</b>. Tap one to switch:", keyboard(btns))
 
@@ -2400,7 +2400,7 @@ class Bot:
                                     prefix="" if here else f"Muse · {title}: ")
                     continue
                 text = clean_text(ev_text(val))
-                markup = None if here else keyboard([[button("Open this chat",
+                markup = None if here else keyboard([[button("打开此聊天",
                                                              self.cb("open", session_id, title))]])
                 self.send_md(chat_id, f"💬 Muse · {title}:\n\n{text}", markup)
         # Watermark only after every item went out: a failed send above

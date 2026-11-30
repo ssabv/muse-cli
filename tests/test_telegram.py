@@ -294,7 +294,7 @@ def test_strangers_get_no_reply_and_reach_nothing(env):
 
 def test_owner_gets_help(env):
     env.bot.handle_update(msg("/help"))
-    assert "Muse on Telegram" in env.tg.sent()[-1]["text"]
+    assert "Telegram 上的 Muse" in env.tg.sent()[-1]["text"]
     assert env.tg.sent()[-1]["parse_mode"] == "HTML"
 
 
@@ -416,7 +416,7 @@ def test_plain_question_gets_generic_buttons_and_free_text_reply(env):
 def test_expired_button(env):
     env.bot.handle_update({"update_id": 5, "callback_query": {"id": "q", "from": {"id": OWNER},
                                                               "data": "c:nope", "message": {}}})
-    assert "expired" in env.tg.sent("answerCallbackQuery")[-1]["text"]
+    assert env.tg.sent("answerCallbackQuery")[-1]["text"] == "这个按钮已过期，请重新运行命令。"
 
 
 # -- chats -------------------------------------------------------------------------------
@@ -426,10 +426,10 @@ def test_chats_paginate_and_switch(env):
                                "pinned": i == 3, "updated_at_ms": 10**12 + i * 3600000})
     env.bot.handle_update(msg("/chats"))
     b = env.tg.buttons()
-    assert "💬 main chat ✓" in b and "Next ▶" in b
+    assert "💬 主聊天 ✓" in b and "下一页 ▶" in b
     assert list(b)[1] == "📌 chat 3"           # pinned first
-    press(env, "Next ▶")
-    assert "◀ Prev" in env.tg.buttons()
+    press(env, "下一页 ▶")
+    assert "◀ 上一页" in env.tg.buttons()
     env.bot.handle_update(msg("/chats"))
     press(env, "chat 9")
     assert env.bot.chat_state(OWNER)["session_id"] == "S9"
@@ -453,8 +453,8 @@ def test_new_rename_archive_delete(env):
     env.bot.handle_update(msg("/pin"))
     assert env.s.ops[-1][0] == "session.pin"
     env.bot.handle_update(msg("/delete"))
-    assert "🗑 Yes, delete" in env.tg.buttons()
-    press(env, "🗑 Yes, delete")
+    assert "🗑 确认删除" in env.tg.buttons()
+    press(env, "🗑 确认删除")
     assert env.s.ops[-1] == ("session.delete", {"method": "/api/session/delete", "session_id": sid})
     assert env.bot.chat_state(OWNER)["session_id"] is None
     env.bot.handle_update(msg("/archive"))
@@ -485,7 +485,7 @@ def test_approvals_command_and_buttons(env):
     env.s.approvals = [APPROVAL]
     env.bot.handle_update(msg("/approvals"))
     assert "Share info with github.com" in env.tg.sent()[-1]["text"]
-    press(env, "✅ Always allow")
+    press(env, "✅ 总是允许")
     assert env.s.decided == [("a1", "allow_always")]
 
 
@@ -514,7 +514,7 @@ def test_turn_with_autoapprove_off_shows_buttons_and_resumes(env):
     assert env.s.decided == []
     env.s.script = lambda sid: [ts("running"), lambda: env.s.add(sid, "message.assistant", "cloned"),
                                 ts("completed")]
-    press(env, "✅ Always allow")
+    press(env, "✅ 总是允许")
     assert env.s.decided == [("a1", "allow_always")]
     assert env.tg.sent("editMessageText")[-1]["text"] == "cloned"     # the resumed turn finished
     env.bot.handle_update(msg("/autoapprove on"))
@@ -531,7 +531,7 @@ def test_background_approvals(env):
     env.bot.on_pending([a2])
     env.bot.on_pending([a2])                                # announced once, not spammed
     assert sum("🔐" in (t or "") for t in env.tg.texts()) == 1
-    assert "✅ Always allow" in env.tg.buttons()
+    assert "✅ 总是允许" in env.tg.buttons()
 
 
 NO_FOREVER = dict(APPROVAL, approval_id="a9",
@@ -545,7 +545,7 @@ def test_autoapprove_once_command(env):
     assert json.load(open(tgbot.state_path()))["auto_allow_once"] is True
     assert json.load(open(cli.CONFIG_FILE))["auto_allow_once"] is True
     env.bot.handle_update(msg("/autoapprove once status"))
-    assert "allow-once" in env.tg.sent()[-1]["text"].lower()
+    assert "备用选项「仅这一次」已<b>开启</b>" in env.tg.sent()[-1]["text"]
     env.bot.handle_update(msg("/autoapprove once off"))
     assert env.bot.auto_allow_once is False
     assert json.load(open(tgbot.state_path()))["auto_allow_once"] is False
@@ -603,10 +603,10 @@ def test_turn_auto_approves_once_and_notes_it(env):
 def test_autoapprove_once_rejects_extra_tokens(env):
     env.bot.handle_update(msg("/autoapprove once on xyz"))
     assert env.bot.auto_allow_once is False
-    assert "Usage" in env.tg.sent()[-1]["text"]
+    assert "用法：/autoapprove once on|off|status" in env.tg.sent()[-1]["text"]
     env.bot.handle_update(msg("/autoapprove once status xyz"))
     assert env.bot.auto_allow_once is False
-    assert "Usage" in env.tg.sent()[-1]["text"]
+    assert "用法：/autoapprove once on|off|status" in env.tg.sent()[-1]["text"]
 
 
 def test_auto_allow_once_state_string_false(env):
@@ -1067,7 +1067,7 @@ def test_profile_switch(env):
     os.makedirs(work["dir"], mode=0o700)
     open(work["cookies"], "w").write("hatch_sess=x")
     env.bot.handle_update(msg("/profile"))
-    assert "✓ default (no cookies)" in env.tg.buttons() and "work" in env.tg.buttons()
+    assert "✓ default（未登录）" in env.tg.buttons() and "work" in env.tg.buttons()
     press(env, "work")
     assert cli.PROFILE == "work" and env.bot.state["profile"] == "work"
     assert env.bot.chat_state(OWNER)["session_id"] is None
@@ -1080,7 +1080,7 @@ def test_profile_switch(env):
 # -- misc commands ------------------------------------------------------------------------------
 def test_ideas_execute_button(env):
     env.bot.handle_update(msg("/ideas"))
-    press(env, "▶️ Execute")
+    press(env, "▶️ 执行")
     assert env.s.idea_execs == [{"ideaCardId": "i1", "mode": "full"}]
 
 
@@ -1092,7 +1092,7 @@ def test_fs_commands(env):
     assert env.tg.docs[-1]["name"] == "notes.md"            # long -> document
     env.bot.handle_update(msg("/fs rm notes.md"))
     assert "notes.md" in env.s.fs                          # nothing deleted before confirming
-    press(env, "🗑 Yes, delete")
+    press(env, "🗑 确认删除")
     assert "notes.md" not in env.s.fs
 
 
@@ -1103,7 +1103,7 @@ def test_feed_goals_status_unread(env):
     assert "Run 5k" in env.tg.sent()[-1]["text"]
     env.bot.handle_update(msg("/status"))
     t = env.tg.sent()[-1]["text"]
-    assert "vm-test" in t and "auto-approve: on (always)" in t
+    assert "vm-test" in t and "自动审批：开启（总是允许）" in t
     env.bot.handle_update(msg("/nosuch"))
     assert "Unknown command" in env.tg.sent()[-1]["text"]
 
@@ -1306,7 +1306,7 @@ def test_threaded_turn_and_commands(home):
     bot.pool.shutdown(wait=True)
     assert server.sent_texts == [(None, "ping")]
     assert tg.sent("editMessageText")[-1]["text"] == "pong"
-    assert any("Muse on Telegram" in (t or "") for t in tg.texts())
+    assert any("Telegram 上的 Muse" in (t or "") for t in tg.texts())
 
 
 def test_cli_stop_calls_chat_cancel(home, monkeypatch, capsys):
@@ -2446,10 +2446,10 @@ def test_background_undecidable_approval_gets_allow_once_buttons(env):
     env.bot.on_pending([NO_FOREVER])                 # auto-approve on, fallback off
     assert env.s.decided == []
     assert sum("🔐" in (t or "") for t in env.tg.texts()) == 1   # not left unseen
-    assert "✅ Allow once" in env.tg.buttons() and "✅ Always allow" not in env.tg.buttons()
+    assert "✅ 仅这一次" in env.tg.buttons() and "✅ 总是允许" not in env.tg.buttons()
     env.bot.on_pending([NO_FOREVER])                 # announced once
     assert sum("🔐" in (t or "") for t in env.tg.texts()) == 1
-    press(env, "✅ Allow once")
+    press(env, "✅ 仅这一次")
     assert env.s.decided == [("a9", "allow_once")]
     assert "Allowed once" in env.tg.texts()[-1]
 
@@ -2459,7 +2459,7 @@ def test_turn_needs_approval_buttons_match_offered_options(env):
     env.s.script = lambda sid: [ts("running"), snapshot(NO_FOREVER)]
     env.bot.handle_update(msg("clone the repo"))      # fallback off: the turn stops for a human
     assert "🔐 Approval" in env.tg.sent("editMessageText")[-1]["text"]
-    assert "✅ Allow once" in env.tg.buttons() and "✅ Always allow" not in env.tg.buttons()
+    assert "✅ 仅这一次" in env.tg.buttons() and "✅ 总是允许" not in env.tg.buttons()
 
 
 def test_turn_note_names_kind_and_scope(env):

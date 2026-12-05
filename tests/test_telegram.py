@@ -498,17 +498,17 @@ def test_bad_token_rejected():
         TelegramAPI("not-a-token")
 
 
-# -- message -> Muse -> streamed reply ------------------------------------------------------
-def test_message_streams_and_finishes(env):
+# -- message -> Muse -> permanent reply ------------------------------------------------------
+def test_message_delivers_permanent_reply_and_marks_ledger(env):
     env.bot.handle_update(msg("reply with pong"))
     assert env.s.sent_texts == [(None, "reply with pong")]
-    texts = env.tg.texts()
-    assert texts[0] == "⏳ 正在发送给 Muse…"
-    # The body preview is separate from the status bubble; final delivery is HTML.
-    partial = [t for t in texts if t in ("po", "pong")]
-    assert partial, texts
-    final = env.tg.sent("editMessageText")[-1]
+    sent = env.tg.sent("sendMessage")
+    assert sent[0]["text"] == "⏳ 正在发送给 Muse…"
+    replies = [p for p in sent if p.get("text") == "pong"]
+    assert len(replies) == 1
+    final = replies[0]
     assert final["text"] == "pong" and final["parse_mode"] == "HTML"
+    assert not any("pong" in (p.get("text") or "") for p in env.tg.sent("editMessageText"))
     assert not env.bot.turns
     # the delivered assistant event is in the ledger: the monitor will not re-forward it
     assert env.bot.ledger_sent(None, env.s.seq, chat_id=OWNER)
@@ -518,7 +518,7 @@ def test_html_parse_error_falls_back_to_plain(env):
     env.s.reply = "**bold** reply"
     env.tg.html_fails = 1
     env.bot.handle_update(msg("hi"))
-    last = env.tg.sent("editMessageText")[-1]
+    last = next(p for p in env.tg.sent("sendMessage") if p.get("text") == "bold reply")
     assert "parse_mode" not in last and last["text"] == "bold reply"
 
 
@@ -536,7 +536,8 @@ def test_huge_reply_becomes_document(env):
     env.bot.handle_update(msg("code please"))
     assert env.tg.docs and env.tg.docs[-1]["name"].endswith(".md")
     assert b"print(1)" in env.tg.docs[-1]["data"]
-    assert "完整回复见附件" in env.tg.sent("editMessageText")[-1]["text"]
+    assert env.tg.docs[-1]["caption"] == "Muse 的完整回复"
+    assert not any("print(1)" in (p.get("text") or "") for p in env.tg.sent("editMessageText"))
 
 
 def test_long_reply_document_failure_falls_back_to_chunks(env, monkeypatch):
@@ -546,11 +547,11 @@ def test_long_reply_document_failure_falls_back_to_chunks(env, monkeypatch):
         raise TelegramError("sendDocument", 400, "rejected")
 
     monkeypatch.setattr(env.bot, "send_doc", fail_doc)
-    env.bot.deliver_reply(OWNER, 123, text)
-    assert "分段发送完整回复" in env.tg.sent("editMessageText")[-1]["text"]
+    env.bot.deliver_reply(OWNER, text)
     sends = env.tg.sent("sendMessage")
     assert "".join(p["text"] for p in sends) == text
     assert all(len(p["text"]) <= 4096 for p in sends)
+    assert not env.tg.sent("editMessageText")
 
 
 def test_long_reply_shows_notice_when_document_and_text_fallback_fail(env, monkeypatch):
@@ -563,7 +564,7 @@ def test_long_reply_shows_notice_when_document_and_text_fallback_fail(env, monke
     monkeypatch.setattr(env.bot, "send_doc", fail_doc)
     monkeypatch.setattr(env.bot, "send_md", fail_text)
     with pytest.raises(ConnectionError):
-        env.bot.deliver_reply(OWNER, 123, "x" * 16000)
+        env.bot.deliver_reply(OWNER, "x" * 16000)
     assert any("附件发送失败" in text for text in env.tg.texts() if text)
 
 
@@ -629,7 +630,7 @@ def test_widget_options_become_buttons_and_answer_goes_back(env):
     env.s.reply, env.s.reply_extra = "ok, Beta", {}
     press(env, "Beta")
     assert env.s.sent_texts[-1] == (None, "Beta")
-    assert env.tg.sent("editMessageText")[-1]["text"] == "ok, Beta"
+    assert any(p.get("text") == "ok, Beta" for p in env.tg.sent("sendMessage"))
 
 
 def test_numbered_question_buttons():
@@ -1291,7 +1292,7 @@ def test_stop_during_turn(env):
     env.bot.handle_update(msg("count to 100"))
     assert env.s.cancels == [{}]
     assert any("已停止 Muse 的当前任务" in (t or "") for t in env.tg.texts())
-    assert "⏹ 已停止。" in env.tg.sent("editMessageText")[-1]["text"]
+    assert any("⏹ 已停止。" in (p.get("text") or "") for p in env.tg.sent("sendMessage"))
 
 
 def test_stop_in_side_chat_and_idle(env):
@@ -1598,13 +1599,14 @@ def test_missing_status_bubble_still_delivers_reply(env, monkeypatch):
     assert not env.tg.sent("editMessageText")
 
 
-def test_failed_placeholder_edit_falls_back_to_new_full_reply(env, monkeypatch):
+def test_reply_delivery_never_edits_a_placeholder(env, monkeypatch):
     def fail_edit(chat_id, message_id, text, markup=None):
-        raise TelegramError("editMessageText", 400, "message to edit not found")
+        raise AssertionError("reply delivery must not edit a message")
 
     monkeypatch.setattr(env.bot, "edit", fail_edit)
-    env.bot.deliver_reply(OWNER, 999, "full reply")
+    env.bot.deliver_reply(OWNER, "full reply")
     assert env.tg.texts() == ["full reply"]
+    assert not env.tg.sent("editMessageText")
 
 
 def test_markup_expansion_preserves_formatting_and_all_text(env):
@@ -1797,7 +1799,7 @@ def test_threaded_turn_and_commands(home):
         _t.sleep(0.05)
     bot.pool.shutdown(wait=True)
     assert server.sent_texts == [(None, "ping")]
-    assert tg.sent("editMessageText")[-1]["text"] == "pong"
+    assert any(p.get("text") == "pong" for p in tg.sent("sendMessage"))
     assert any("Telegram 上的 Muse" in (t or "") for t in tg.texts())
 
 
@@ -2370,7 +2372,7 @@ def test_no_muse_finished_ping_after_long_turn(env):
     env.bot.handle_update(msg("long job"))
     assert not any("Muse finished" in (t or "") for t in env.tg.texts())
     assert _last_body_text(env.tg) == "all done"
-    assert len(env.tg.sent()) == 2                 # status and separate body bubbles
+    assert len(env.tg.sent()) == 2                 # initial status and permanent reply
 
 
 def _last_text_of(tg, mid):
@@ -2405,16 +2407,18 @@ def test_image_first_turn_deletes_the_status_bubble(env):
     env.s.script = script
     env.bot.handle_update(msg("duck"))
     deleted = [p for m, p in env.tg.calls if m == "deleteMessage"]
-    assert len(deleted) == 1 and deleted[0]["message_id"] == 1
+    assert [p["message_id"] for p in deleted] == [1]
     assert 1 not in env.tg.messages           # status removed after media delivery
     assert [d["kind"] for d in env.tg.docs] == ["photo"]
 
 
-def test_streaming_edit_cannot_land_after_the_final_reply(env):
-    """A ticker edit racing the final edit must not overwrite the reply with a ⏳ status."""
+def test_status_edit_finishes_before_the_turn_closes(env):
+    """A status edit racing turn completion cannot continue after the turn closes."""
     import threading
     t = tgbot.Turn(env.bot, OWNER, None, "main")
-    t.status_msg_id = 5
+    env.bot.register_turn(t)
+    env.bot.status_create(t, "⏳ Waiting…")
+    t.status = "🔧 Working"
     entered, release = threading.Event(), threading.Event()
     calls = []
 
@@ -2439,6 +2443,9 @@ def test_streaming_edit_cannot_land_after_the_final_reply(env):
     t.dirty = True
     t.maybe_edit(force=True)              # nothing after finish
     assert len(calls) == 1
+    env.bot._cleanup_turn_status(t)
+    env.bot.unregister_turn(t)
+    assert not env.bot.statuses
 
 
 def test_replayed_online_before_the_turn_is_not_shown(env):
@@ -2495,12 +2502,11 @@ def test_live_image_is_sent_during_the_turn_in_order_once(env):
     env.bot.handle_update(msg("duck"))
     assert seen == [1]                       # the photo was out before the turn ended
     before = next(i for i, item in enumerate(order)
-                  if item in (("sendMessage", "Xong rồi, ảnh vịt con đây."),
-                              ("editMessageText", "Xong rồi, ảnh vịt con đây.")))
+                  if item == ("sendMessage", "Xong rồi, ảnh vịt con đây."))
     photo = order.index("photo")
     after = next(i for i, item in enumerate(order)
                  if item == ("sendMessage", "Một chú vịt con."))
-    assert before < photo < after
+    assert photo < before < after
     assert [x for x in order if x == "photo"] == ["photo"]
     final = [x for x in order if x != "photo"][-1]
     assert final[1] == "Một chú vịt con."
@@ -2511,7 +2517,7 @@ def test_live_image_is_sent_during_the_turn_in_order_once(env):
     assert len(env.tg.docs) == 1 and env.s.downloads == [DUCK]
 
 
-def test_live_image_first_keeps_status_until_turn_end_and_text_follows(env):
+def test_live_image_first_drops_status_around_media_and_text_follows(env):
     order = []
     orig_send_file, orig_call = env.tg.send_file, env.tg.call
 
@@ -2522,6 +2528,8 @@ def test_live_image_first_keeps_status_until_turn_end_and_text_follows(env):
     def call(method, **p):
         if method == "deleteMessage":
             order.append("delete")
+        elif method == "sendMessage" and p.get("text") == "Đây là ảnh.":
+            order.append("reply")
         return orig_call(method, **p)
     env.tg.send_file, env.tg.call = send_file, call
 
@@ -2533,8 +2541,8 @@ def test_live_image_first_keeps_status_until_turn_end_and_text_follows(env):
                 ts("completed")]
     env.s.script = script
     env.bot.handle_update(msg("duck"))
-    assert order == ["photo", "delete"]          # status persists through media, then is deleted
-    assert env.tg.texts()[-1] == "Đây là ảnh."   # the text after it in a bubble below the photo
+    assert order == ["delete", "photo", "delete", "reply"]
+    assert env.tg.texts()[-1] == "Đây là ảnh."
 
 
 def test_live_image_threaded_goes_out_before_turn_end(home):
@@ -2709,9 +2717,12 @@ def test_live_image_last_removes_the_empty_trailing_bubble(env):
     env.s.script = script
     env.bot.handle_update(msg("duck"))
     assert len(env.tg.docs) == 1
-    assert len(env.tg.sent("deleteMessage")) == 1     # the status bubble opened after the photo
-    finals = [p["text"] for p in env.tg.sent("editMessageText") if " · " not in p["text"]]
+    assert [p["message_id"] for p in env.tg.sent("deleteMessage")] == [1, 3]
+    finals = [p["text"] for p in env.tg.sent("sendMessage")
+              if not (p.get("text") or "").startswith(("⏳", "⌛"))]
     assert finals == ["Đây là ảnh."]
+    assert not any("Đây là ảnh." in p.get("text", "")
+                   for p in env.tg.sent("editMessageText"))
 
 
 def test_curl_sessions_are_never_shared_between_threads(monkeypatch):
@@ -2769,7 +2780,7 @@ def _no_warning(tg):
     assert bad == []
 
 
-def test_drop_mid_turn_resumes_and_finishes_in_the_same_bubble(shared_env):
+def test_drop_mid_turn_resumes_without_duplicate_replies(shared_env):
     env = shared_env
     other = "sandbox://workspace/imagine_media/second.webp"
     calls, order = [], []
@@ -2781,7 +2792,7 @@ def test_drop_mid_turn_resumes_and_finishes_in_the_same_bubble(shared_env):
 
     def call(method, **p):
         t = p.get("text") or ""
-        if method in ("sendMessage", "editMessageText") and "⏳" not in t and " · " not in t:
+        if method == "sendMessage" and "⏳" not in t and " · " not in t:
             order.append((method, t))
         if method == "deleteMessage":
             order.append(("delete", p["message_id"]))
@@ -2807,23 +2818,22 @@ def test_drop_mid_turn_resumes_and_finishes_in_the_same_bubble(shared_env):
     env.bot.handle_update(msg("duck"))
     assert len(calls) == 2 and len(SharedGW.opened) == 2      # reconnected once, resubscribed
     _no_warning(env.tg)
-    # Muse's order, nothing lost, nothing twice
-    before = next(i for i, item in enumerate(order)
-                  if item in (("sendMessage", "Xong rồi, ảnh vịt con đây."),
-                              ("editMessageText", "Xong rồi, ảnh vịt con đây.")))
+    # Muse's order, nothing lost, nothing twice. The first image was sent live
+    # before its text reply was finalized; the recovered image stays between replies.
+    before = order.index(("sendMessage", "Xong rồi, ảnh vịt con đây."))
     first_file = order.index(("file", "media-generation-duck-0-abc.webp"))
     second_file = order.index(("file", "second.webp"))
     after = next(i for i, item in enumerate(order)
                  if item == ("sendMessage", "Một chú vịt con."))
     deletes = [i for i, item in enumerate(order)
                if isinstance(item, tuple) and item[0] == "delete"]
-    assert before < first_file < second_file < after < deletes[0]
-    assert len(deletes) == 1
+    assert deletes[0] < first_file < before < second_file < after
+    assert len(deletes) == 2 and deletes[1] < before
     assert sorted(env.s.downloads) == sorted([DUCK, other])
     assert not env.bot.turns
 
 
-def test_drop_in_a_text_turn_keeps_the_status_bubble(shared_env):
+def test_drop_in_a_text_turn_delivers_one_permanent_reply(shared_env):
     env = shared_env
     calls = []
 
@@ -2838,8 +2848,11 @@ def test_drop_in_a_text_turn_keeps_the_status_bubble(shared_env):
     _no_warning(env.tg)
     first_bubble = env.tg.sent("sendMessage")[0]
     assert "正在发送给 Muse" in first_bubble["text"]
-    assert len(env.tg.sent("sendMessage")) == 2  # status and separate body preview
+    assert len(env.tg.sent("sendMessage")) == 2  # initial status and final reply
     assert _last_body_text(env.tg) == "Hello there."
+    assert not env.bot.statuses
+    assert not any("Hello there." in (p.get("text") or "")
+                   for p in env.tg.sent("editMessageText"))
 
 
 def test_monitor_resubscribes_and_catches_up_once(home):

@@ -65,7 +65,6 @@ def test_later_turn_does_not_redeliver_a_completed_reply(env):
     first = _turn(bot)
     first.session_id = "same-session"
     first.user_seq = 100
-    first.msg_id = 500
     bot.finish_turn(first, {"outcome": "done", "replies": [
         {"seq": 101, "text": "R1 from the first turn"},
     ]})
@@ -74,7 +73,6 @@ def test_later_turn_does_not_redeliver_a_completed_reply(env):
     second = _turn(bot)
     second.session_id = "same-session"
     second.user_seq = 102
-    second.msg_id = 501
     before = len(env.tg.calls)
     bot.finish_turn(second, {"outcome": "done", "replies": [
         {"seq": 101, "text": "R1 from the first turn"},
@@ -132,7 +130,7 @@ def test_failed_live_send_leaves_file_for_end_of_turn_retry(env):
     res = {"replies": [{"seq": 6, "text": "here it is"}]}
     evs = [{"seq": 5, "event_name": "delta.presentation",
             "payload": {"resources": [dict(r)]}}]
-    env.bot.finish_split(turn, res, evs, [], None)
+    env.bot.finish_split(turn, res["replies"], evs, [], None)
     assert len(env.tg.docs) == 1
 
 
@@ -348,10 +346,11 @@ def test_after_turn_ledger_marks_only_replies_actually_delivered(env):
     assert not env.bot.ledger_sent(None, 105, chat_id=OWNER)
 
 
-def test_preview_edit_failure_retains_latest_text_for_next_tick(env, monkeypatch, caplog):
+def test_status_edit_failure_retries_without_streaming_reply_text(env, monkeypatch, caplog):
     turn = _turn(env.bot)
     turn.bot = env.bot
-    turn.msg_id = 700
+    status_id = env.bot.status_create(turn, "⏳ Working…")
+    turn.status = "Checking invite page"
     turn.parts["m1"] = "latest reply"
     turn.dirty = True
     calls = []
@@ -365,53 +364,49 @@ def test_preview_edit_failure_retains_latest_text_for_next_tick(env, monkeypatch
     with caplog.at_level("WARNING", logger="muse_cli.telegram"):
         turn.maybe_edit(force=True)
         assert turn.dirty is True
-        assert turn.shown is None
+        assert turn.status_shown == "⏳ Working…"
         assert turn.last_edit == 0
         turn.maybe_edit(force=True)
 
-    assert calls == [turn.render(), turn.render()]
+    assert len(calls) == 2
+    assert all("Checking invite page" in text and "latest reply" not in text for text in calls)
     assert turn.dirty is False
-    assert turn.shown is not None and "latest reply" in turn.shown
-    assert any("preview edit failed" in message for message in caplog.messages)
+    assert turn.status_shown == calls[-1]
+    assert all(p["message_id"] == status_id for p in env.tg.sent("editMessageText"))
+    assert env.tg.sent("sendMessage")[0]["text"] == "⏳ Working…"
+    assert any("status preview edit failed" in message for message in caplog.messages)
 
 
-def test_status_and_body_previews_use_separate_messages_and_update_in_place(env):
+def test_only_status_is_edited_as_reply_text_changes(env):
     turn = _turn(env.bot)
     turn.bot = env.bot
-    turn.status_msg_id = 700
-    turn.preview_can_recreate = True
+    status_id = env.bot.status_create(turn, "⏳ Working…")
     turn.status = "Checking invite page"
     turn.parts["m1"] = "The invite is valid."
     turn.dirty = True
 
     turn.maybe_edit(force=True)
-    body_id = turn.msg_id
-    assert body_id is not None and body_id != turn.status_msg_id
-    status_edit = env.tg.sent("editMessageText")[-1]
-    body_send = env.tg.sent("sendMessage")[-1]
-    assert status_edit["message_id"] == turn.status_msg_id
-    assert "Checking invite page" in status_edit["text"]
-    assert "The invite is valid." not in status_edit["text"]
-    assert body_send["text"] == "The invite is valid."
-    assert "Checking invite page" not in body_send["text"]
+    assert len(env.tg.sent("editMessageText")) == 1
+    assert env.tg.sent("editMessageText")[0]["message_id"] == status_id
+    assert "Checking invite page" in env.tg.sent("editMessageText")[0]["text"]
+    assert "The invite is valid." not in env.tg.sent("editMessageText")[0]["text"]
+    assert [p["text"] for p in env.tg.sent("sendMessage")] == ["⏳ Working…"]
 
     turn.status = "Opening the destination"
     turn.parts["m1"] = "The invite is valid. Welcome!"
     turn.dirty = True
     turn.maybe_edit(force=True)
     edits = env.tg.sent("editMessageText")
-    assert [p["message_id"] for p in edits] == [turn.status_msg_id, turn.status_msg_id, body_id]
-    assert "Opening the destination" in edits[-2]["text"]
-    assert "The invite is valid. Welcome!" not in edits[-2]["text"]
-    assert edits[-1]["text"] == "The invite is valid. Welcome!"
-    assert "Opening the destination" not in edits[-1]["text"]
+    assert [p["message_id"] for p in edits] == [status_id, status_id]
+    assert "Opening the destination" in edits[-1]["text"]
+    assert "The invite is valid. Welcome!" not in edits[-1]["text"]
+    assert [p["text"] for p in env.tg.sent("sendMessage")] == ["⏳ Working…"]
 
 
-def test_finish_turn_deletes_status_after_final_reply_delivery(env):
+def test_finish_turn_deletes_status_before_final_reply_delivery(env):
     turn = _turn(env.bot)
     turn.bot = env.bot
-    turn.status_msg_id = 701
-    status_id = turn.status_msg_id
+    status_id = env.bot.status_create(turn, "⏳ Working…")
     turn.user_seq = 100
     env.bot.turn_history = lambda _turn: []
 
@@ -423,15 +418,14 @@ def test_finish_turn_deletes_status_after_final_reply_delivery(env):
     delete_index = methods.index("deleteMessage")
     delivery_index = next(i for i, (method, params) in enumerate(env.tg.calls)
                           if method == "sendMessage" and params.get("text") == "The final answer.")
-    assert delivery_index < delete_index
+    assert delete_index < delivery_index
     assert env.tg.calls[delete_index][1]["message_id"] == status_id
 
 
 def test_status_delete_failure_uses_fallback_and_warns(env, monkeypatch, caplog):
     turn = _turn(env.bot)
     turn.bot = env.bot
-    turn.status_msg_id = 702
-    status_id = turn.status_msg_id
+    status_id = env.bot.status_create(turn, "⏳ Working…")
     turn.user_seq = 100
     env.bot.turn_history = lambda _turn: []
     original = env.tg.call
@@ -450,27 +444,29 @@ def test_status_delete_failure_uses_fallback_and_warns(env, monkeypatch, caplog)
     fallback = [p for p in env.tg.sent("editMessageText")
                 if p.get("message_id") == status_id]
     assert fallback[-1]["text"] == "⬆️"
-    assert any("deleteMessage failed" in message for message in caplog.messages)
+    assert any("status delete failed" in message for message in caplog.messages)
 
 
 def test_turn_error_cleans_status_after_body_error_delivery(env):
     turn = _turn(env.bot)
     turn.bot = env.bot
-    turn.msg_id = 705
-    turn.status_msg_id = 706
+    status_id = env.bot.status_create(turn, "⏳ Working…")
 
     env.bot._turn_error(turn, "Muse could not finish this turn.")
 
     methods = [method for method, _params in env.tg.calls]
-    assert methods.index("editMessageText") < methods.index("deleteMessage")
-    assert env.tg.calls[-1][1]["message_id"] == 706
-    assert 706 not in env.tg.messages
-    assert env.tg.messages[705]["text"] == "Muse could not finish this turn."
+    delete_index = methods.index("deleteMessage")
+    send_index = next(i for i, (method, params) in enumerate(env.tg.calls)
+                      if method == "sendMessage" and params.get("text") == "Muse could not finish this turn.")
+    assert delete_index < send_index
+    assert env.tg.calls[delete_index][1]["message_id"] == status_id
+    assert status_id not in env.tg.messages
 
 
 def test_status_is_cleaned_even_if_final_delivery_raises(env, monkeypatch):
     turn = _turn(env.bot)
-    turn.status_msg_id = 707
+    turn.bot = env.bot
+    status_id = env.bot.status_create(turn, "⏳ Working…")
 
     def fail(_turn, _result):
         raise RuntimeError("delivery failed")
@@ -479,15 +475,14 @@ def test_status_is_cleaned_even_if_final_delivery_raises(env, monkeypatch):
     with pytest.raises(RuntimeError, match="delivery failed"):
         env.bot.finish_turn(turn, {"outcome": "done", "replies": []})
 
-    assert env.tg.sent("deleteMessage")[-1]["message_id"] == 707
+    assert env.tg.sent("deleteMessage")[-1]["message_id"] == status_id
     assert not turn.delivering
 
 
-def test_live_media_keeps_status_message_and_splits_body_preview(env, monkeypatch):
+def test_live_media_moves_status_without_streaming_a_body_preview(env, monkeypatch):
     turn = _turn(env.bot)
     turn.bot = env.bot
-    turn.status_msg_id = 703
-    turn.msg_id = 704
+    status_id = env.bot.status_create(turn, "⏳ Working…")
     turn.parts["m1"] = "Before the image"
     turn.status = "Generating image"
     monkeypatch.setattr(env.bot, "media_sent", lambda *_args, **_kwargs: True)
@@ -495,44 +490,48 @@ def test_live_media_keeps_status_message_and_splits_body_preview(env, monkeypatc
 
     env.bot._send_live(turn, {"path": "image.png"}, None, 101)
 
-    assert turn.status_msg_id == 703
-    assert turn.bubbles == [704]
-    assert turn.msg_id is None
-    assert not any(method == "deleteMessage" and params.get("message_id") == 703
-                   for method, params in env.tg.calls)
-    edits = env.tg.sent("editMessageText")
-    assert any(p["message_id"] == 703 and "Generating image" in p["text"] for p in edits)
-    assert any(p["message_id"] == 704 and p["text"] == "Before the image" for p in edits)
-    assert all("Generating image" not in p["text"] for p in edits if p["message_id"] == 704)
+    assert turn.status_msg_id != status_id
+    assert env.bot.status_owner(turn)["id"] == turn.status_msg_id
+    assert env.tg.sent("deleteMessage")[0]["message_id"] == status_id
+    assert not env.tg.sent("editMessageText")
+    assert [p["text"] for p in env.tg.sent("sendMessage")] == [
+        "⏳ Working…", turn.status_shown]
+    assert "Before the image" not in turn.status_shown
 
 
-def test_preview_stops_after_bounded_consecutive_failures(env, monkeypatch, caplog):
+def test_status_edit_retries_after_transient_failures(env, monkeypatch, caplog):
     turn = _turn(env.bot)
     turn.bot = env.bot
-    turn.msg_id = 701
+    status_id = env.bot.status_create(turn, "⏳ Working…")
+    turn.status = "Still working"
     turn.parts["m1"] = "latest reply"
     turn.dirty = True
     calls = []
+    original = env.bot.edit_plain
 
-    def fail(_chat, _msg, _text, **_kw):
-        calls.append(1)
-        raise TelegramError("editMessageText", 500, "temporary failure")
+    def fail_twice(chat, msg, text, **kw):
+        calls.append(text)
+        if len(calls) < 3:
+            raise TelegramError("editMessageText", 500, "temporary failure")
+        return original(chat, msg, text, **kw)
 
-    monkeypatch.setattr(env.bot, "edit_plain", fail)
+    monkeypatch.setattr(env.bot, "edit_plain", fail_twice)
     with caplog.at_level("WARNING", logger="muse_cli.telegram"):
-        for _ in range(5):
+        for _ in range(3):
             turn.dirty = True
             turn.maybe_edit(force=True)
 
     assert len(calls) == 3
-    assert turn.preview_stopped is True
-    assert any("preview stopped" in message for message in caplog.messages)
+    assert env.bot.status_owner(turn)["id"] == status_id
+    assert all("Still working" in text and "latest reply" not in text for text in calls)
+    assert any("status preview edit failed" in message for message in caplog.messages)
 
 
-def test_unusable_preview_bubble_is_replaced_with_new_message(env, monkeypatch, caplog):
+def test_unavailable_status_does_not_create_a_reply_preview(env, monkeypatch, caplog):
     turn = _turn(env.bot)
     turn.bot = env.bot
-    turn.msg_id = 702
+    status_id = env.bot.status_create(turn, "⏳ Working…")
+    turn.status = "Still working"
     turn.parts["m1"] = "latest reply"
     turn.dirty = True
 
@@ -542,36 +541,32 @@ def test_unusable_preview_bubble_is_replaced_with_new_message(env, monkeypatch, 
     monkeypatch.setattr(env.bot, "edit_plain", gone)
     with caplog.at_level("WARNING", logger="muse_cli.telegram"):
         turn.maybe_edit(force=True)
-    assert turn.msg_id is None
-    assert any("preview bubble is unavailable" in message for message in caplog.messages)
-
-    turn.maybe_edit(force=True)
-    assert turn.msg_id is not None
-    assert env.tg.sent("sendMessage")[-1]["text"].startswith("latest reply")
+    assert env.bot.status_owner(turn)["id"] == status_id
+    assert [p["text"] for p in env.tg.sent("sendMessage")] == ["⏳ Working…"]
+    assert any("status preview edit failed" in message for message in caplog.messages)
 
 
-def test_preview_bubble_rebuilds_after_media_and_elapsed_time_continues(env, monkeypatch):
+def test_status_elapsed_time_continues_without_a_body_bubble(env, monkeypatch):
     now = [100.0]
     monkeypatch.setattr(env.bot, "clock", lambda: now[0])
     turn = tgbot.Turn(env.bot, OWNER, None, "Main")
-    turn.status_msg_id = 705
-    turn.preview_can_recreate = True
-    turn.msg_id = None
+    turn.bot = env.bot
+    status_id = env.bot.status_create(turn, "⏳ Starting…")
+    turn.status = "Generating image"
     turn.parts["m1"] = "after the photo"
     turn.dirty = True
 
     turn.maybe_edit(force=True)
-    sent = env.tg.sent("sendMessage")[-1]
-    assert turn.msg_id == env.tg.next_id - 1
     now[0] += 3
     turn.dirty = True
     turn.maybe_edit(force=True)
 
     status_edit = [p for p in env.tg.sent("editMessageText")
-                   if p["message_id"] == turn.status_msg_id][-1]
+                   if p["message_id"] == status_id][-1]
     assert "3s" in status_edit["text"]
-    assert env.tg.sent("editMessageText")[-1]["message_id"] == turn.status_msg_id
-    assert "after the photo" in sent["text"]
+    assert env.tg.sent("editMessageText")[-1]["message_id"] == status_id
+    assert [p["text"] for p in env.tg.sent("sendMessage")] == ["⏳ Starting…"]
+    assert "after the photo" not in status_edit["text"]
 
 
 def test_preview_edits_keep_250ms_minimum(env, monkeypatch):
@@ -579,12 +574,15 @@ def test_preview_edits_keep_250ms_minimum(env, monkeypatch):
     now = [100.0]
     monkeypatch.setattr(env.bot, "clock", lambda: now[0])
     turn = tgbot.Turn(env.bot, OWNER, None, "Main")
-    turn.msg_id = 703
+    turn.bot = env.bot
+    status_id = env.bot.status_create(turn, "⏳ Starting…")
+    turn.status = "First status"
     turn.parts["m1"] = "first"
     turn.dirty = True
     turn.maybe_edit(force=True)
     assert len(env.tg.sent("editMessageText")) == 1
 
+    turn.status = "Second status"
     turn.parts["m1"] = "second"
     turn.dirty = True
     now[0] += 0.249
@@ -593,6 +591,8 @@ def test_preview_edits_keep_250ms_minimum(env, monkeypatch):
     now[0] += 0.001
     turn.maybe_edit()
     assert len(env.tg.sent("editMessageText")) == 2
+    assert {p["message_id"] for p in env.tg.sent("editMessageText")} == {status_id}
+    assert [p["text"] for p in env.tg.sent("sendMessage")] == ["⏳ Starting…"]
 
 
 def test_skippable_chunk_failure_does_not_abort_later_chunks(env):
@@ -624,7 +624,7 @@ def test_same_sequence_chunk_is_not_resent(env):
 
 
 def test_final_reply_retry_skips_successful_ledger_chunks(env):
-    text = "x" * 4000
+    text = "x" * (tgapi.CHUNK + 100)
     ledger = {"profile": env.bot.profile, "session_id": None, "seq": 601}
     original = env.tg.call
     attempts = []
@@ -632,18 +632,18 @@ def test_final_reply_retry_skips_successful_ledger_chunks(env):
     def fail_first_page(method, _http_timeout=None, _retries=None, **params):
         if method == "sendMessage":
             attempts.append(params["text"])
-            if len(attempts) == 1:
+            if len(attempts) == 2:
                 raise TelegramError(method, 500, "temporary failure")
         return original(method, _http_timeout, _retries, **params)
 
     env.tg.call = fail_first_page
     with pytest.raises(TelegramError):
-        env.bot.deliver_reply(OWNER, 900, text, _ledger=ledger)
+        env.bot.deliver_reply(OWNER, text, _ledger=ledger)
     assert env.bot.ledger_sent(None, 601, chat_id=OWNER, chunk=0)
     assert not env.bot.ledger_sent(None, 601, chat_id=OWNER, chunk=1)
 
-    env.bot.deliver_reply(OWNER, None, text, _ledger=ledger)
-    assert len(attempts) == 2
+    env.bot.deliver_reply(OWNER, text, _ledger=ledger)
+    assert len(attempts) == 3
     assert env.bot.ledger_sent(None, 601, chat_id=OWNER, chunk=1)
     assert env.bot.ledger_sent(None, 601, chat_id=OWNER)
 
@@ -652,7 +652,6 @@ def test_finish_turn_sends_each_reply_and_puts_question_note_last(env, caplog):
     bot = env.bot
     turn = _turn(bot)
     turn.user_seq = 100
-    turn.msg_id = 500
     bot.turn_history = lambda _turn: []
     replies = [
         {"seq": 101, "text": " \n  "},
@@ -663,15 +662,15 @@ def test_finish_turn_sends_each_reply_and_puts_question_note_last(env, caplog):
     with caplog.at_level("INFO", logger="muse_cli.telegram"):
         bot.finish_turn(turn, {"outcome": "needs_input", "replies": replies})
 
-    edits = env.tg.sent("editMessageText")
     sends = env.tg.sent("sendMessage")
-    assert [p["text"] for p in edits] == ["first reply"]
-    assert not edits[-1].get("reply_markup")
-    assert len(sends) == 1
-    assert sends[0]["text"].startswith("last reply\n\n❓")
-    assert sends[0].get("reply_markup", {}).get("inline_keyboard")
-    assert "first reply" not in sends[0]["text"]
-    assert not any(" \n  " in p["text"] for p in edits + sends)
+    assert [p["text"] for p in sends] == [
+        "first reply",
+        "last reply\n\n❓ Muse 需要你回答。可以点选答案，也可以直接发消息。",
+    ]
+    assert not any(p.get("reply_markup") for p in sends[:-1])
+    assert sends[-1].get("reply_markup", {}).get("inline_keyboard")
+    assert not env.tg.sent("editMessageText")
+    assert not any(" \n  " in p["text"] for p in sends)
     delivery_log = next(line for line in caplog.messages if "deliver replies" in line)
     assert "chat=1001" in delivery_log and "seqs=[102, 103]" in delivery_log
     assert "lengths=[11, 10]" in delivery_log
@@ -682,7 +681,6 @@ def test_extra_reply_documents_get_unique_stems(env, monkeypatch):
     bot = env.bot
     turn = _turn(bot)
     turn.user_seq = 100
-    turn.msg_id = 500
     bot.turn_history = lambda _turn: []
     names = []
     monkeypatch.setattr(tgbot, "needs_document", lambda _text: True)
@@ -699,23 +697,11 @@ def test_extra_reply_documents_get_unique_stems(env, monkeypatch):
 def test_deliver_interleaved_keeps_adjacent_replies_separate_and_media_order(env, monkeypatch):
     bot = env.bot
     turn = _turn(bot)
-    turn.msg_id = 500
     media = {"path": "late.png", "byte_len": 1, "mime": "image/png"}
     markup = {"inline_keyboard": [[{"text": "answer", "callback_data": "a"}]]}
     events = []
-    deliver_reply = bot.deliver_reply
-    send_md = bot.send_md
-
-    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply", **kwargs):
-        events.append(("reply", msg_id, text, markup))
-        return deliver_reply(chat_id, msg_id, text, markup, stem, **kwargs)
-
-    def record_send(chat_id, text, markup=None, **kwargs):
-        events.append(("reply", None, text, markup))
-        return send_md(chat_id, text, markup, **kwargs)
-
-    monkeypatch.setattr(bot, "deliver_reply", record_reply)
-    monkeypatch.setattr(bot, "send_md", record_send)
+    monkeypatch.setattr(bot, "send_md", lambda _chat, text, markup=None, **_kwargs:
+                        events.append(("reply", text, markup)))
     monkeypatch.setattr(bot, "send_media", lambda _chat, _sid, seq, _r, **_kw:
                         events.append(("media", seq)))
     bot.deliver_interleaved(
@@ -726,20 +712,17 @@ def test_deliver_interleaved_keeps_adjacent_replies_separate_and_media_order(env
         [(103, media)], ["status note"], markup, "muse-reply-100")
 
     assert [(e[0], e[1]) for e in events] == [
-        ("reply", 500), ("reply", None), ("media", 103), ("reply", None)]
-    assert [e[2] for e in events if e[0] == "reply"] == [
-        "first", "second", "third\n\nstatus note"]
-    assert events[0][3] is None and events[1][3] is None
-    assert events[-1][3] == markup
+        ("reply", "first"), ("reply", "second"), ("media", 103),
+        ("reply", "third\n\nstatus note")]
+    assert events[0][2] is None and events[1][2] is None
+    assert events[-1][2] == markup
 
 
-def test_finish_split_splits_group_and_orders_late_media(env, monkeypatch):
+def test_finish_split_sends_replies_and_late_media_in_sequence(env, monkeypatch):
     bot = env.bot
     turn = _turn(bot)
     turn.user_seq = 100
     turn.live_order = ["sandbox://live.png"]
-    turn.bubbles = [501]
-    turn.msg_id = 502
     live = {"path": "sandbox://live.png", "byte_len": 1, "mime": "image/png"}
     late = {"path": "sandbox://late.png", "byte_len": 1, "mime": "image/png"}
     evs = [
@@ -747,43 +730,30 @@ def test_finish_split_splits_group_and_orders_late_media(env, monkeypatch):
         {"seq": 102, "event_name": "delta.presentation", "payload": {"resources": [late]}},
     ]
     events = []
-    deliver_reply = bot.deliver_reply
-    send_md = bot.send_md
+    def record_send(_chat, text, _markup=None, **_kwargs):
+        events.append(("reply", text))
 
-    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply", **kwargs):
-        events.append(("reply", msg_id, text))
-        bot.send_md = send_md   # deliver_reply(None) sends via send_md; count once
-        try:
-            return deliver_reply(chat_id, msg_id, text, markup, stem, **kwargs)
-        finally:
-            bot.send_md = record_send
-
-    def record_send(chat_id, text, markup=None, **kwargs):
-        events.append(("reply", None, text))
-        return send_md(chat_id, text, markup, **kwargs)
-
-    monkeypatch.setattr(bot, "deliver_reply", record_reply)
     monkeypatch.setattr(bot, "send_md", record_send)
     monkeypatch.setattr(bot, "send_media", lambda _chat, _sid, seq, _r, **_kw:
                         events.append(("media", seq)))
-    bot.finish_split(turn, {"replies": [
+    monkeypatch.setattr(bot, "media_sent", lambda _chat, _sid, _seq, resource, _profile=None:
+                        resource["path"] == live["path"])
+    bot.finish_split(turn, [
         {"seq": 101, "text": "group first"}, {"seq": 103, "text": "group extra"},
         {"seq": 105, "text": "after late media"},
-    ]}, evs, [], None)
+    ], evs, [], None)
 
     assert events == [
-        ("reply", 501, "group first"), ("media", 102),
-        ("reply", None, "group extra"), ("reply", 502, "after late media"),
+        ("reply", "group first"), ("media", 102),
+        ("reply", "group extra"), ("reply", "after late media"),
     ]
 
 
-def test_finish_split_carries_replies_past_missing_bubble(env, monkeypatch):
+def test_finish_split_keeps_all_replies_after_live_media(env, monkeypatch):
     bot = env.bot
     turn = _turn(bot)
     turn.user_seq = 100
     turn.live_order = ["sandbox://live-1.png", "sandbox://live-2.png"]
-    turn.bubbles = [None, 503]
-    turn.msg_id = 504
     resources = [
         {"path": "sandbox://live-1.png", "byte_len": 1, "mime": "image/png"},
         {"path": "sandbox://live-2.png", "byte_len": 1, "mime": "image/png"},
@@ -791,28 +761,14 @@ def test_finish_split_carries_replies_past_missing_bubble(env, monkeypatch):
     evs = [{"seq": seq, "event_name": "delta.presentation", "payload": {"resources": [r]}}
            for seq, r in zip((102, 104), resources)]
     events = []
-    deliver_reply = bot.deliver_reply
-    send_md = bot.send_md
-
-    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply", **kwargs):
-        events.append((msg_id, text))
-        bot.send_md = send_md   # deliver_reply(None) sends via send_md; count once
-        try:
-            return deliver_reply(chat_id, msg_id, text, markup, stem, **kwargs)
-        finally:
-            bot.send_md = record_send
-
-    def record_send(chat_id, text, markup=None, **kwargs):
-        events.append((None, text))
-        return send_md(chat_id, text, markup, **kwargs)
-
-    monkeypatch.setattr(bot, "deliver_reply", record_reply)
-    monkeypatch.setattr(bot, "send_md", record_send)
-    bot.finish_split(turn, {"replies": [
+    monkeypatch.setattr(bot, "send_md", lambda _chat, text, _markup=None, **_kwargs:
+                        events.append(("reply", text)))
+    monkeypatch.setattr(bot, "media_sent", lambda *_args, **_kwargs: True)
+    bot.finish_split(turn, [
         {"seq": 101, "text": "carried first"}, {"seq": 103, "text": "carried extra"},
-    ]}, evs, [], None)
+    ], evs, [], None)
 
-    assert events == [(503, "carried first"), (None, "carried extra")]
+    assert events == [("reply", "carried first"), ("reply", "carried extra")]
 
 
 def test_finish_turn_delivery_lock_is_per_chat(env, monkeypatch):
@@ -867,7 +823,6 @@ def test_finish_turn_delivery_failure_does_not_record_reply_in_ledger(env, monke
     bot = env.bot
     turn = _turn(bot)
     turn.user_seq = 100
-    turn.msg_id = 500
     bot.turn_history = lambda _turn: []
     bot.seed_ledger(None, 100)
 

@@ -3,8 +3,8 @@
 One long-polling process (getUpdates, no webhook, no extra dependency) that
 bridges a Telegram bot to the active muse-cli profile:
 
-- plain messages go to Muse in the chat's current conversation and the reply
-  streams into one Telegram message (edited about once a second);
+- plain messages go to Muse in the chat's current conversation and each reply
+  is sent as a permanent Telegram message beneath one changing status message;
 - questions/widgets become inline buttons; approvals are auto-approved with
   Muse's forever choice (allow_always) unless /autoapprove off;
 - photos/documents are uploaded to System Files (telegram-inbox/);
@@ -306,7 +306,7 @@ class Timing:
 
 # -- one Muse turn ---------------------------------------------------------------
 class Turn:
-    """A message sent to Muse, with separate body and status Telegram messages."""
+    """A message sent to Muse, with permanent replies and one chat status."""
 
     def __init__(self, bot, chat_id, session_id, title):
         self.bot = bot
@@ -315,7 +315,6 @@ class Turn:
         self.title = title
         self.profile = getattr(bot, "profile", None)
         self.muse = getattr(bot, "muse", None)
-        self.msg_id = None
         self.status_msg_id = None
         self.user_seq = None
         self.parts = collections.OrderedDict()   # message id -> text so far
@@ -323,12 +322,8 @@ class Turn:
         self.started = bot.clock()
         self.last_edit = 0.0
         self.last_delta = 0.0
-        self.shown = None
         self.status_shown = None
         self.dirty = False
-        self.preview_can_recreate = False
-        self.preview_failures = 0
-        self.preview_stopped = False
         self.cancel_requested = False
         self.stop_waiting = False
         self.finished = False
@@ -339,16 +334,29 @@ class Turn:
         self.lock = threading.Lock()
         self.edit_lock = threading.Lock()   # no streaming edit can land after the final one
         self.timing = Timing()
-        # media sent live, mid-turn: the bubble is split around each file
+        # Media sent live is deduplicated against the turn-end history sweep.
         self.live_seen = set()     # paths seen in delta.presentation
         self.live_order = []       # paths sent live, in order
-        self.bubbles = []          # the bubble before each live file (None: deleted)
-        self.bubble_text = {}      # bubble id -> final text it already shows
-        self.frozen = {}           # message key -> text length already in an earlier bubble
         self.media_jobs = []
         self._media_exec = None
         self.main_events = threading.Event()   # the turn's own subscription is delivering
         self._part_keys = {}     # alternate message id -> canonical parts key (see _part_key)
+        self.live_sent_keys = set()  # parts keys already sent to Telegram
+        self.live_texts = []     # reply texts sent live, for the end-of-turn sweep
+        self.live_matched = []   # seqs of live-sent replies matched in history
+        self.key_mine = {}       # parts key -> owned by this turn (decided at first sight)
+
+    def _message_is_mine(self, key):
+        """A live message belongs to the turn that was newest when it started.
+
+        Interjections get their own turn while the previous one keeps running;
+        both subscribe to the same session, so the same reply would otherwise be
+        delivered twice. Decide once, at first sight of the message."""
+        if key not in self.key_mine:
+            latest = getattr(self.bot, "last_user_seq", {}).get(self.chat_id)
+            self.key_mine[key] = (self.user_seq is None or latest is None
+                                  or latest == self.user_seq)
+        return self.key_mine[key]
 
     def _part_key(self, p):
         """One parts key per message, whatever id a delta carries.
@@ -417,6 +425,9 @@ class Turn:
             return
         name = event_name(ev) or ""
         p = _payload(ev)
+        if name == "delta.text_append" or name.startswith("delta.message"):
+            if not self._message_is_mine(self._part_key(p)):
+                return          # another (newer) turn owns this message
         tm = self.timing
         tm.mark("first_event")
         if name == "agent.status" and p.get("activity_code") not in (None, "online"):
@@ -425,11 +436,12 @@ class Turn:
             tm.mark("first_delta")
         elif name == "delta.presentation":
             tm.mark("presentation_seen")
-            if self.msg_id is not None or self.status_msg_id is not None or self.bubbles:
+            if getattr(self.bot, "status_owner", None) and self.bot.status_owner(self):
                 try:
                     self.bot.live_media(self, ev)
                 except Exception as e:  # noqa: BLE001
                     log.warning("live media: %s", e)
+        finished_text = None
         with self.lock:
             if name == "delta.text_append":
                 key = self._part_key(p)
@@ -447,6 +459,7 @@ class Turn:
                 if isinstance(full, str) and full.strip():
                     self.parts[key] = full
                     self.dirty = True
+                    finished_text = (key, full, p)
                 self.last_delta = time.monotonic()
             elif not self.cancel_requested:
                 st = status_from_event(ev)
@@ -462,6 +475,10 @@ class Turn:
                 if st and st != self.status:
                     self.status = st
                     self.dirty = True
+        if finished_text is not None:
+            send = getattr(self.bot, "send_live_reply", None)
+            if send is not None:
+                send(self, finished_text[0], finished_text[1], finished_text[2])
         self.maybe_edit()
 
     def set_partial_from_history(self, events):
@@ -485,95 +502,56 @@ class Turn:
                     self.dirty = True
 
     def body(self):
-        """Streamed text not yet shown in an earlier (pre-media) bubble."""
+        """Assemble text received for this turn."""
         from ..wait import clean_text
         with self.lock:
-            texts = [t[self.frozen.get(k, 0):] for k, t in self.parts.items()]
+            texts = list(self.parts.values())
         return clean_text("\n\n".join(t for t in texts if t.strip()).strip())
-
-    def render_body(self):
-        body = self.body()
-        if len(body) > 3300:
-            body = "…" + body[-3300:]
-        return body
 
     def render_status(self):
         elapsed = fmt_secs(self.bot.clock() - self.started)
         return f"{self.status} · {elapsed}"
 
-    def render(self):
-        """The body preview only; status is rendered into its own message."""
-        return self.render_body()
-
     def maybe_edit(self, force=False):
+        """Keep the chat's status line moving; nothing streams into a bubble.
+
+        Replies are permanent messages now, so the only editable message left
+        is the status bubble the bot owns for this chat."""
         if self.finished:
+            return
+        owner = getattr(self.bot, "status_owner", None)
+        if owner is None:       # a bare TurnState (unit tests) has no status bubble
+            self.dirty = False
             return
         now = self.bot.clock()
         interval = max(PREVIEW_MIN_INTERVAL, self.bot.edit_interval)
         if not force and (not self.dirty or now - self.last_edit < interval):
             return
         with self.edit_lock:
-            if self.finished:       # the final reply owns the message now
+            if self.finished:
                 return
-            status = self.render_status()
-            status_failed = False
-            if self.status_msg_id is not None and status != self.status_shown:
-                try:
-                    self.bot.edit_plain(
-                        self.chat_id, self.status_msg_id, status,
-                        replaceable_key=f"status-preview:{self.chat_id}:{self.status_msg_id}")
-                    self.status_shown = status
-                    self.last_edit = now
-                except Exception as error:  # noqa: BLE001 - retry status on the next tick
-                    status_failed = True
-                    log.warning("status preview edit failed chat=%s: %s", self.chat_id, error)
-
-            text = "" if self.preview_stopped else self.render_body()
-            if text and (self.msg_id is not None or self.preview_can_recreate):
-                if self.msg_id is None or text != self.shown:
-                    try:
-                        if self.msg_id is None:
-                            key = f"preview:{self.chat_id}"
-                            call_replaceable = getattr(self.bot.api, "call_replaceable", None)
-                            if call_replaceable:
-                                result = call_replaceable("sendMessage", replace_key=key,
-                                                          chat_id=self.chat_id, text=text)
-                            else:
-                                result = self.bot.api.call("sendMessage", chat_id=self.chat_id,
-                                                           text=text)
-                            self.msg_id = result["message_id"]
-                        else:
-                            self.bot.edit_plain(
-                                self.chat_id, self.msg_id, text,
-                                replaceable_key=f"preview:{self.chat_id}:{self.msg_id}")
-                    except Exception as error:  # noqa: BLE001 - previews retry without losing state
-                        self.dirty = True
-                        description = str(getattr(error, "description", error)).lower()
-                        if any(term in description for term in (
-                                "message to edit not found", "message can't be edited",
-                                "message identifier is not specified")):
-                            self.msg_id = None
-                            self.shown = None
-                            self.preview_can_recreate = True
-                            self.preview_failures = 0
-                            log.warning("preview bubble is unavailable chat=%s: %s", self.chat_id, error)
-                            return
-                        self.preview_failures += 1
-                        log.warning("preview edit failed chat=%s attempt=%d/%d: %s", self.chat_id,
-                                    self.preview_failures, MAX_PREVIEW_FAILURES, error)
-                        if self.preview_failures >= MAX_PREVIEW_FAILURES:
-                            self.preview_stopped = True
-                            self.dirty = False
-                            log.warning("preview stopped after %d consecutive failures chat=%s",
-                                        self.preview_failures, self.chat_id)
-                        return
-                    self.shown = text
-                    self.last_edit = now
-                    self.preview_failures = 0
-            self.dirty = status_failed
+            cur = owner(self)
+            if cur is None:     # an interjection took the chat's status over
+                self.dirty = False
+                return
+            text = self.render_status()
+            if text == cur.get("text"):
+                self.dirty = False
+                return
+            try:
+                self.bot.edit_plain(self.chat_id, cur["id"], text,
+                                    replaceable_key=f"status:{self.chat_id}")
+            except Exception as error:  # noqa: BLE001 - retry on the next tick
+                log.warning("status preview edit failed chat=%s: %s", self.chat_id, error)
+                self.dirty = True
+                return
+            cur["text"] = text
+            self.status_shown = text
+            self.last_edit = now
+            self.dirty = False
 
     def finish(self):
-        """Stop streaming edits; waits for one in flight so it cannot overwrite the reply."""
+        """Stop status edits and wait for an in-flight edit before turn cleanup."""
         with self.edit_lock:
             self.finished = True
 
@@ -665,7 +643,7 @@ class Bot:
         self._auth_notice_generation = 0
         self._auth_notice_sending = None
         self._auth_recovered_during_notice = False
-        self.delivery_locks = {}   # chat_id -> lock; final replies serialize per chat
+        self.delivery_locks = {}   # chat_id -> lock; replies and status changes serialize
         self.muse = muse or Muse()
         self.muse.on_auth_error = self.auth_problem
         self.muse.on_auth_ok = self.auth_ok
@@ -674,6 +652,8 @@ class Bot:
         self.callbacks = collections.OrderedDict()
         self.panel_prompts = {}  # one addressed input prompt per (chat, user)
         self.turns = {}            # chat_id -> Turn
+        self.statuses = {}         # chat_id -> {"id": msg_id, "text": shown, "turn": Turn}
+        self.last_user_seq = {}    # chat_id -> seq of the newest message sent to Muse
         self.inflight_turns = []   # all turns, including interjections in the same chat
         self.turn_threads = set()
         self.profile_muses = {}
@@ -1194,7 +1174,7 @@ class Bot:
     def live_media(self, turn, ev):
         """A delta.presentation arrived (subscription thread): start the download
         now and queue the send on the turn's media worker (one per turn, so the
-        order is Muse's). The streamed bubble is split around the file."""
+        file order is Muse's)."""
         for r in backend.event_resources(ev):
             path = r["path"]
             with turn.lock:
@@ -1212,60 +1192,28 @@ class Bot:
                 turn.media_jobs.append(turn.media_exec().submit(self._send_live, turn, r, fut, seq))
 
     def _send_live(self, turn, r, fut, seq=None):
+        """A file Muse showed mid-turn: send it now as its own message.
+
+        The status is dropped, the file goes out, and the status is recreated
+        underneath it."""
         chat_id = turn.chat_id
-        try:
-            if fut is not None and not self.sync:
-                try:
-                    fut.result(timeout=MEDIA_FETCH_WAIT)  # wait for the bytes before touching the bubble
-                except Exception:     # noqa: BLE001 - send_media reports it
-                    pass
-            with turn.edit_lock:
-                body = turn.body()
-                if body:
-                    try:
-                        if turn.msg_id is None:
-                            preview = turn.render_body()
-                            turn.msg_id = self.send(chat_id, preview, html=False)
-                            turn.shown = preview
-                            turn.bubble_text[turn.msg_id] = preview
-                        else:
-                            self.deliver_reply(chat_id, turn.msg_id, body)
-                            turn.bubble_text[turn.msg_id] = body
-                    except Exception as e:  # noqa: BLE001
-                        log.warning("freeze preview edit failed: %s", e)
-                elif turn.msg_id is not None:
-                    self.drop_status_bubble(chat_id, turn.msg_id,
-                                            "🖼 " + (media_label(r) or media_name(r)))
-                turn.bubbles.append(turn.msg_id if body else None)
-                with turn.lock:
-                    for k, v in turn.parts.items():
-                        turn.frozen[k] = len(v)
-                turn.msg_id = None
-                turn.live_order.append(r["path"])
-            self.send_media(chat_id, turn.session_id, seq, r, fetched=fut, claimed=True,
-                            muse=turn.muse, profile=turn.profile)
-            if not self.media_sent(chat_id, turn.session_id, seq, r, turn.profile):
-                # send_media returns True even on failure (after sending
-                # a notice and releasing the claim): the file was NOT
-                # delivered, so it must stay in the end-of-turn retry
-                # set instead of being marked live-sent. The watermark
-                # still caps at `upto`, which includes this file's seq:
-                # a file failing BOTH the live and the end-of-turn send
-                # is passed by the watermark and reachable only via
-                # /files. That residual is documented, not fixed here.
-                with turn.lock:
-                    if r["path"] in turn.live_order:
-                        turn.live_order.remove(r["path"])
-            turn.timing.mark("media_sent")
-        finally:
-            with turn.edit_lock:
-                turn.preview_can_recreate = True
-            if not turn.finished:
-                turn.dirty = True
-                turn.maybe_edit(force=True)
+        if fut is not None and not self.sync:
+            try:
+                fut.result(timeout=MEDIA_FETCH_WAIT)  # bytes first, then the chat
+            except Exception:     # noqa: BLE001 - send_media reports it
+                pass
+        with self._delivery_lock(chat_id):
+            self.status_drop(chat_id, "⬆️")
+            try:
+                self.send_media(chat_id, turn.session_id, seq, r, fetched=fut, claimed=True,
+                                muse=turn.muse, profile=turn.profile)
+                turn.timing.mark("media_sent")
+            finally:
+                if not turn.finished:
+                    self.status_create(turn)
 
     def send_doc_or_text(self, chat_id, name, text, caption=None, markup=None, html="md",
-                         preview_msg_id=None, _ledger=None):
+                         _ledger=None):
         try:
             result = self.send_doc(chat_id, name, text.encode(), caption=caption, markup=markup)
             if _ledger:
@@ -1275,12 +1223,6 @@ class Bot:
         except Exception as e:  # noqa: BLE001 - preserve a long reply if Telegram rejects the file
             log.warning("long reply document send failed chat=%s name=%s: %s",
                         chat_id, name, str(e)[:200])
-        if preview_msg_id is not None:
-            try:
-                self.edit(chat_id, preview_msg_id,
-                          "⚠️ 附件发送失败，正在分段发送完整回复。", html=False)
-            except Exception:  # noqa: BLE001
-                log.warning("reply preview update failed chat=%s", chat_id, exc_info=True)
         try:
             if html == "md":
                 return self.send_md(chat_id, text, markup, _ledger=_ledger)
@@ -1560,6 +1502,11 @@ class Bot:
                 start = chat_id not in self.workers
                 if start:
                     self.workers[chat_id] = None
+        if job[0] == "text":
+            # The user spoke again: drop the status now; the turn that owns the
+            # answer recreates it at the bottom after its next reply.
+            with self._delivery_lock(chat_id):
+                self.status_drop(chat_id, "⬆️")
         log.info("queue chat=%s job=%s ahead=%d turn_active=%s", chat_id, job[0], ahead,
                  turn is not None)
         if dispatch:
@@ -1646,18 +1593,7 @@ class Bot:
                  short(text))
 
         def bubble():
-            try:
-                mid = self.api.call("sendMessage", chat_id=chat_id,
-                                    text="⏳ 正在发送给 Muse…")["message_id"]
-                with turn.edit_lock:
-                    if turn.status_msg_id is None and not turn.finished:
-                        turn.status_msg_id = mid
-                        turn.preview_can_recreate = True
-                        turn.timing.mark("bubble_sent")
-                        return
-                self.drop_status_bubble(chat_id, mid, "⬆️")
-            except Exception as e:  # noqa: BLE001
-                log.warning("status bubble failed: %s", e)
+            self.status_create(turn, "⏳ 正在发送给 Muse…")
         bubble_t = None
         try:
             # The status bubble goes to Telegram while the message goes to Muse.
@@ -1685,6 +1621,7 @@ class Bot:
                                      "请先用 /history 查看记录，再决定是否重发。")
                     return
                 turn.user_seq = user_seq
+                self.last_user_seq[chat_id] = user_seq
                 turn.dirty = True
                 turn.maybe_edit(force=True)
                 if not self.sync:
@@ -1722,12 +1659,7 @@ class Bot:
         self.register_turn(turn)
         log.info("turn resume chat=%s session=%s after_seq=%s", chat_id, session_id or MAIN, after_seq)
         try:
-            try:
-                turn.status_msg_id = self.api.call("sendMessage", chat_id=chat_id,
-                                                   text="⏳ Muse 正在继续处理…")["message_id"]
-                turn.preview_can_recreate = True
-            except (TelegramError, OSError, TimeoutError) as e:
-                log.warning("resume status bubble failed: %s", e)
+            self.status_create(turn, "⏳ Muse 正在继续处理…")
             self._follow(turn, after_seq, require_running=False)
         except AuthError:
             self._turn_error(turn, "🔑 muse.ai 登录已过期，请用 /login 更新 Cookie。")
@@ -1740,15 +1672,20 @@ class Bot:
 
     def _turn_error(self, turn, text):
         turn.finish()
+        turn.delivering = True
         try:
-            if turn.msg_id is not None:
-                self.edit(turn.chat_id, turn.msg_id, text, html=False)
-            else:
-                self.send(turn.chat_id, text, html=False)
-        except Exception:  # noqa: BLE001
-            pass
+            turn.wait_media()
+            delivery_lock = self._delivery_lock(turn.chat_id)
+            with delivery_lock:
+                try:
+                    self.status_drop(turn.chat_id, "⬆️")
+                    self.send(turn.chat_id, text, html=False)
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    self._cleanup_turn_status(turn)
         finally:
-            self._cleanup_turn_status(turn)
+            turn.delivering = False
 
     def _early_events(self, turn, gw):
         """Subscribe before the message is sent: Muse's status shows while the
@@ -1791,8 +1728,10 @@ class Bot:
                     body = {"limit": 10}
                     if turn.session_id:
                         body["session_id"] = turn.session_id
-                    evs = gw.call_json("chat.history", body=body).get("chat_events", [])
-                    turn.set_partial_from_history(sorted(evs, key=lambda e: e.get("seq") or 0))
+                    evs = sorted(gw.call_json("chat.history", body=body).get("chat_events", []),
+                                 key=lambda e: e.get("seq") or 0)
+                    turn.set_partial_from_history(evs)
+                    self.deliver_completed(turn, evs)
                 except Exception as e:  # noqa: BLE001
                     log.warning("history poll failed: %s", e)
             if not turn.finished:
@@ -1822,32 +1761,45 @@ class Bot:
 
     def finish_turn(self, turn, res):
         """Deliver a finished turn; session_busy stays true throughout."""
-        with self.lock:
-            delivery_lock = self.delivery_locks.setdefault(turn.chat_id, threading.Lock())
+        turn.finish()
         turn.delivering = True   # busy while queued on the lock too, not just sending
         try:
+            turn.wait_media()
+            delivery_lock = self._delivery_lock(turn.chat_id)
             with delivery_lock:
-                self._finish_turn(turn, res)
+                try:
+                    self.status_drop(turn.chat_id, "⬆️")
+                    self._finish_turn(turn, res)
+                finally:
+                    self._cleanup_turn_status(turn)
         finally:
-            try:
-                self._cleanup_turn_status(turn)
-            finally:
-                turn.delivering = False
+            turn.delivering = False
 
     def _cleanup_turn_status(self, turn):
-        status_id = turn.status_msg_id
-        if status_id is None or status_id == turn.msg_id:
-            return
+        """Delete the chat's status (nobody may keep it) and let the newest live
+        turn rebuild it, so a finished turn never leaves a bubble behind."""
+        stale = turn.status_msg_id
+        drop_current = self.status_owner(turn) is not None
         turn.status_msg_id = None
-        try:
-            self.drop_status_bubble(turn.chat_id, status_id, "⬆️")
-        except Exception as e:  # noqa: BLE001 - reply delivery must not fail on status cleanup
-            log.warning("status bubble cleanup failed chat=%s: %s", turn.chat_id, e)
+        if drop_current:
+            try:
+                self.status_drop(turn.chat_id, "⬆️")
+            except Exception as e:  # noqa: BLE001 - reply delivery must not fail here
+                log.warning("status bubble cleanup failed chat=%s: %s", turn.chat_id, e)
+            stale = None
+        if stale is not None and stale not in [s["id"] for s in self.statuses.values()]:
+            try:
+                self.api.call("deleteMessage", chat_id=turn.chat_id, message_id=stale)
+            except Exception:  # noqa: BLE001 - it may already be gone
+                pass
+        other = self.newest_turn(turn.chat_id)
+        if other is not None and not other.finished:
+            self.status_create(other)
 
     def _finish_turn(self, turn, res):
         chat_id = turn.chat_id
         outcome = res.get("outcome")
-        replies = self._unsent_replies(turn, res.get("replies"))
+        replies = self._pending_replies(turn, res)
         log.info("deliver replies chat=%s seqs=%s lengths=%s", chat_id,
                  [r.get("seq") for r in replies], [len(r["text"]) for r in replies])
         notes = []
@@ -1888,7 +1840,6 @@ class Bot:
                              "收到 Muse 的回复后会转发到这里。")
         for e in res.get("auto_approve_errors") or []:
             notes.append(f"⚠️ 无法自动审批 {e.get('approval_id')}：{e.get('error')}")
-        turn.wait_media()
         evs = self.turn_history(turn)
         # Cap the watermark at what this turn delivered: the history window
         # may already hold a later turn's events, which the monitor must
@@ -1897,7 +1848,7 @@ class Bot:
                    + [r.get("seq") or 0 for r in res.get("replies") or []]
                    + [q for q, _r in media_from_events(evs, turn.user_seq or 0)] or [0])
         if turn.live_order:
-            self.finish_split(turn, res, evs, notes, markup)
+            self.finish_split(turn, replies, evs, notes, markup)
             turn.timing.mark("final_edit")
             self.after_turn(turn, evs, upto=upto,
                             delivered_seqs=self._turn_delivered_seqs(turn, replies, evs, upto))
@@ -1918,91 +1869,230 @@ class Bot:
                     reply_stem = stem if i == 0 else f"{stem}-extra-{i}"
                     ledger = {"profile": turn.profile, "session_id": turn.session_id,
                               "seq": reply.get("seq")} if reply.get("seq") is not None else None
-                    self.deliver_reply(chat_id, turn.msg_id if i == 0 else None, body,
+                    self.deliver_reply(chat_id, body,
                                        markup if last else None, stem=reply_stem, _ledger=ledger)
             else:
-                body = "（没有回复正文）" if outcome in ("done", "needs_input") else ""
-                full = (body + ("\n\n" if body and notes else "") + "\n".join(notes)).strip() or "（已完成）"
-                self.deliver_reply(chat_id, turn.msg_id, full, markup, stem=stem)
+                # Every reply already went out live: only notes (approvals,
+                # questions, stop notices) still need a message of their own.
+                full = "\n".join(notes).strip()
+                if full:
+                    self.deliver_reply(chat_id, full, markup, stem=stem)
         else:
             self.deliver_interleaved(turn, replies, media, notes, markup, stem)
         turn.timing.mark("final_edit")
         self.after_turn(turn, evs, upto=upto,
                         delivered_seqs=self._turn_delivered_seqs(turn, replies, evs, upto))
 
-    def finish_split(self, turn, res, evs, notes, markup):
-        """Finish the turn around its live-file bubbles, keeping late files and
-        replies in seq order within each group; notes and buttons go last."""
+    def finish_split(self, turn, replies, evs, notes, markup):
+        """Deliver unsent replies and late files in Muse's sequence order."""
         chat_id = turn.chat_id
         stem = f"muse-reply-{turn.user_seq}"
-        live = {p: i for i, p in enumerate(turn.live_order)}
         shown = media_from_events(evs, turn.user_seq or 0)
-        replies = self._unsent_replies(turn, res.get("replies"))
-        items = sorted([(r.get("seq") or 0, 0, "text", r) for r in replies]
-                       + [(q, 1, "media", r) for q, r in shown], key=lambda x: (x[0], x[1]))
-        groups = [[] for _ in range(len(turn.live_order) + 1)]
-        g, late_count = 0, 0
-        for q, _o, kind, val in items:
-            if kind == "text":
-                groups[g].append((q, kind, val))
-            elif val["path"] in live:
-                g = max(g, live[val["path"]] + 1)
-            elif not self.media_sent(chat_id, turn.session_id, q, val, turn.profile):
-                if late_count < MAX_FILES_PER_TURN:
-                    groups[g].append((q, kind, val))
-                late_count += 1
-        ids = list(turn.bubbles) + [turn.msg_id]
-        carry = []
-        reply_count = 0
-        for bid, group_items in zip(ids[:-1], groups[:-1]):
-            group_items = carry + group_items
-            carry = []
-            if bid is None:
-                carry = group_items    # its bubble is gone (the file came first): move on
-                continue
-            if not any(kind == "text" for _q, kind, _val in group_items):
-                self.drop_status_bubble(chat_id, bid, "⬆️")
-            first_reply = True
-            for q, kind, reply in group_items:
-                if kind == "media":
-                    self.send_media(chat_id, turn.session_id, q, reply,
-                                    muse=turn.muse, profile=turn.profile)
-                    continue
-                reply_count += 1
-                reply_stem = stem if reply_count == 1 else f"{stem}-extra-{reply_count - 1}"
-                ledger = {"profile": turn.profile, "session_id": turn.session_id,
-                          "seq": reply.get("seq")} if reply.get("seq") is not None else None
-                if first_reply and turn.bubble_text.get(bid) != reply["text"]:
-                    self.deliver_reply(chat_id, bid, reply["text"], stem=reply_stem,
-                                       _ledger=ledger)
-                elif not first_reply:
-                    self.deliver_reply(chat_id, None, reply["text"], stem=reply_stem,
-                                       _ledger=ledger)
-                first_reply = False
-        final_items = carry + groups[-1]
-        replies = [val for _q, kind, val in final_items if kind == "text"]
-        late = [(q, val) for q, kind, val in final_items if kind == "media"]
-        turn.msg_id = ids[-1]
+        unsent_media = [(q, resource) for q, resource in shown
+                        if not self.media_sent(chat_id, turn.session_id, q, resource, turn.profile)]
+        if len(unsent_media) > MAX_FILES_PER_TURN:
+            notes.append(f"📎 还有 {len(unsent_media) - MAX_FILES_PER_TURN} 个文件，可用 /files 查看。")
+        late = unsent_media[:MAX_FILES_PER_TURN]
         if replies or late:
-            self.deliver_interleaved(turn, replies, late, notes, markup, stem,
-                                     reply_offset=reply_count)
+            self.deliver_interleaved(turn, replies, late, notes, markup, stem)
             return
         tail = "\n".join(notes) or ("⬆️" if markup else "")
-        if not tail:
-            if turn.msg_id is not None:
-                self.drop_status_bubble(chat_id, turn.msg_id, "⬆️")
-        elif turn.msg_id is None:
+        if tail:
             self.send_md(chat_id, tail, markup)
-        else:
-            self.deliver_reply(chat_id, turn.msg_id, tail, markup, stem=stem)
 
-    def drop_status_bubble(self, chat_id, msg_id, fallback):
-        """Delete a status-only message; if Telegram refuses, turn it into FALLBACK."""
+    # -- the chat's single status bubble ------------------------------------------
+    def _delivery_lock(self, chat_id):
+        with self.lock:
+            return self.delivery_locks.setdefault(chat_id, threading.RLock())
+
+    def status_owner(self, turn):
+        """The status entry of TURN's chat, only if TURN owns it."""
+        with self.lock:
+            cur = self.statuses.get(turn.chat_id)
+        return cur if cur and cur.get("turn") is turn else None
+
+    def newest_turn(self, chat_id):
+        """The live turn that owns the chat's status bubble (the last one)."""
+        with self.lock:
+            turns = [t for t in self.inflight_turns
+                     if t.chat_id == chat_id and not t.finished]
+        return turns[-1] if turns else None
+
+    def status_create(self, turn, text=None):
+        """Send the chat's status bubble, so it is the last message again.
+
+        Whatever status the chat had is deleted first: a second turn must never
+        leave the previous bubble orphaned in the chat."""
+        if turn.finished:
+            return None
+        self.status_drop(turn.chat_id, "⬆️")
+        text = text or turn.render_status()
         try:
-            self.api.call("deleteMessage", chat_id=chat_id, message_id=msg_id)
+            mid = self.api.call("sendMessage", chat_id=turn.chat_id, text=text)["message_id"]
+        except Exception as e:  # noqa: BLE001 - a missing status must not break the turn
+            log.warning("status bubble failed chat=%s: %s", turn.chat_id, e)
+            return None
+        with self.lock:
+            self.statuses[turn.chat_id] = {"id": mid, "text": text, "turn": turn}
+            saved = self.state.setdefault("status_msgs", {})
+            saved[str(turn.chat_id)] = mid
+            self.save_state()
+        turn.status_msg_id = mid
+        turn.status_shown = text
+        turn.timing.mark("bubble_sent")
+        return mid
+
+    def status_drop(self, chat_id, fallback=None):
+        """Delete the chat's status bubble (interjection, or before a reply)."""
+        with self.lock:
+            cur = self.statuses.pop(chat_id, None)
+            if cur and cur["turn"].status_msg_id == cur["id"]:
+                cur["turn"].status_msg_id = None
+            saved = self.state.get("status_msgs") or {}
+            if str(chat_id) in saved:
+                saved.pop(str(chat_id), None)
+                self.save_state()
+        if cur is None:
+            return
+        try:
+            self.api.call("deleteMessage", chat_id=chat_id, message_id=cur["id"])
+        except Exception as e:  # noqa: BLE001 - keep the chat usable when Telegram refuses
+            log.warning("status delete failed chat=%s: %s", chat_id, e)
+            if fallback:
+                try:
+                    self.edit(chat_id, cur["id"], fallback, html=False)
+                except Exception:  # noqa: BLE001
+                    log.warning("status fallback edit failed chat=%s", chat_id)
+
+    def status_refresh(self, turn):
+        """Delete the status and recreate it: the status stays the last message."""
+        with self.lock:
+            has_status = turn.chat_id in self.statuses
+        if has_status:
+            self.status_drop(turn.chat_id, "⬆️")
+        if not turn.finished:
+            self.status_create(turn)
+
+    def send_live_reply(self, turn, key, text, payload=None):
+        """A Muse message finished: send it as its own permanent Telegram message.
+
+        The status bubble is deleted first and recreated afterwards, so replies
+        always land above it and the status keeps sitting at the bottom."""
+        if turn.finished or not (text or "").strip():
+            return
+        with turn.lock:
+            if key in turn.live_sent_keys:
+                return
+            turn.live_sent_keys.add(key)
+            turn.live_texts.append(text.strip())
+        seq = None
+        if payload is not None:
+            # Only the chat event sequence is a ledger key; a delta's
+            # message_seq names the message, not its place in the chat.
+            value = payload.get("chat_event_seq")
+            if isinstance(value, int):
+                seq = value
+        ledger = ({"profile": turn.profile, "session_id": turn.session_id, "seq": seq}
+                  if seq is not None else None)
+        with self.lock:
+            delivery_lock = self.delivery_locks.setdefault(turn.chat_id, threading.Lock())
+        with delivery_lock:
+            with self.lock:
+                has_status = turn.chat_id in self.statuses
+            if has_status:
+                self.status_drop(turn.chat_id, "⬆️")
+            try:
+                if needs_document(text):
+                    self.send_doc_or_text(turn.chat_id, doc_name(f"muse-reply-{seq or 0}", text), text,
+                                          caption="Muse 的完整回复", _ledger=ledger)
+                else:
+                    self.send_md(turn.chat_id, text, None, _ledger=ledger)
+            except Exception as e:  # noqa: BLE001 - the turn-end sweep retries this reply
+                log.warning("live reply send failed chat=%s seq=%s: %s", turn.chat_id, seq, e)
+                with turn.lock:
+                    turn.live_sent_keys.discard(key)
+                    if turn.live_texts and turn.live_texts[-1] == text.strip():
+                        turn.live_texts.pop()
+            newest = self.newest_turn(turn.chat_id)
+            if newest is not None and not newest.finished:
+                self.status_create(newest)
+
+    def deliver_completed(self, turn, evs):
+        """Send the replies of EVS that are finished and not delivered yet.
+
+        Muse's live stream only carries text deltas: a reply becomes final in
+        history (`status: completed`) and nothing announces it, so the ticker
+        polls history every few seconds and this turns those into messages."""
+        floor = turn.user_seq or 0
+        sent = 0
+        for e in sorted(evs, key=lambda e: e.get("seq") or 0):
+            if e.get("event_name") != "message.assistant":
+                continue
+            seq = e.get("seq") or 0
+            if seq <= floor:
+                continue
+            payload = _payload(e)
+            status = str(payload.get("status") or e.get("status") or "").lower()
+            if status not in ("completed", "done", "finished"):
+                continue
+            text = ev_text(e)
+            if not (text or "").strip():
+                continue
+            if self.ledger_sent(turn.session_id, seq, chat_id=turn.chat_id, profile=turn.profile):
+                continue
+            with turn.lock:
+                if text.strip() in turn.live_texts:
+                    continue
+            self.send_live_reply(turn, f"seq:{seq}", text, {"chat_event_seq": seq})
+            sent += 1
+        if sent:
+            log.info("live replies sent chat=%s count=%d", turn.chat_id, sent)
+
+    def _pending_replies(self, turn, res=None):
+        """Replies of this turn Telegram has not received yet.
+
+        The wait result is a snapshot taken when the wait returned, so a reply
+        that lands as the turn ends (a long task's final summary arriving after
+        an interjection) is otherwise lost. Re-read history, keep what the
+        ledger says was never sent, and skip what this turn already sent live."""
+        out = []
+        live = []
+        with turn.lock:
+            live = list(turn.live_texts)
+        try:
+            evs = self.turn_history(turn)
         except Exception as e:  # noqa: BLE001
-            log.warning("deleteMessage failed; editing status bubble instead: %s", e)
-            self.edit(chat_id, msg_id, fallback, html=False)
+            log.warning("pending replies: history failed chat=%s: %s", turn.chat_id, e)
+            evs = []
+        floor = turn.user_seq or 0
+        for e in sorted(evs, key=lambda e: e.get("seq") or 0):
+            if e.get("event_name") != "message.assistant":
+                continue
+            seq = e.get("seq") or 0
+            if seq <= floor:
+                continue
+            text = ev_text(e)
+            if not (text or "").strip():
+                continue
+            if self.ledger_sent(turn.session_id, seq, chat_id=turn.chat_id, profile=turn.profile):
+                continue
+            if text.strip() in live:
+                live.remove(text.strip())
+                with turn.lock:
+                    turn.live_matched.append(seq)
+                continue
+            out.append({"seq": seq, "text": text})
+        if out:
+            return out
+        for reply in _delivery_replies((res or {}).get("replies")):
+            if reply.get("seq") is not None and self.ledger_sent(
+                    turn.session_id, reply["seq"], chat_id=turn.chat_id, profile=turn.profile):
+                continue
+            if reply["text"].strip() in live:
+                live.remove(reply["text"].strip())
+                continue
+            out.append(reply)
+        return out
 
     def turn_history(self, turn):
         try:
@@ -2018,8 +2108,7 @@ class Bot:
                     profile=turn.profile)]
 
     def deliver_interleaved(self, turn, replies, media, notes, markup, stem, reply_offset=0):
-        """Text replies and media in Muse's order: text before an image goes in
-        the streamed message, the image follows, later text after it."""
+        """Deliver text replies and media in Muse's event order."""
         chat_id = turn.chat_id
         replies = self._unsent_replies(turn, replies)
         items = sorted([(r.get("seq") or 0, 0, "text", r["text"]) for r in replies]
@@ -2028,20 +2117,11 @@ class Bot:
         for seq, _o, kind, val in items:
             segs.append((kind, seq, val))
         tail = "\n".join(notes)
-        first = [True]
 
         def put(t, mk=None, reply_stem=stem, seq=None):
-            bubble = first[0] and turn.msg_id is not None
-            first[0] = False
             ledger = ({"profile": turn.profile, "session_id": turn.session_id, "seq": seq}
                       if seq is not None else None)
-            if bubble:
-                self.deliver_reply(chat_id, turn.msg_id, t, mk, stem=reply_stem, _ledger=ledger)
-            elif needs_document(t):
-                self.send_doc_or_text(chat_id, doc_name(reply_stem, t), t,
-                                      caption="Muse 的完整回复", markup=mk, _ledger=ledger)
-            else:
-                self.send_md(chat_id, t, mk, _ledger=ledger)
+            self.deliver_reply(chat_id, t, mk, stem=reply_stem, _ledger=ledger)
 
         reply_count = reply_offset
         for i, (kind, seq, val) in enumerate(segs):
@@ -2053,62 +2133,20 @@ class Bot:
                     markup if last else None, reply_stem, seq)
                 continue
             q, r = seq, val
-            if first[0]:        # media first: drop the pure status bubble
-                first[0] = False
-                if turn.msg_id is not None:
-                    self.drop_status_bubble(chat_id, turn.msg_id,
-                                            "🖼 " + (media_label(r) or media_name(r)))
             self.send_media(chat_id, turn.session_id, q, r, muse=turn.muse, profile=turn.profile)
             if last and (tail or markup):
                 put(tail or "⬆️", markup)
 
-    def deliver_reply(self, chat_id, msg_id, text, markup=None, stem="muse-reply", _ledger=None):
-        if msg_id is None:
-            if needs_document(text):
-                self.send_doc_or_text(chat_id, doc_name(stem, text), text,
-                                      caption="Muse 的完整回复", markup=markup, _ledger=_ledger)
-            else:
-                self.send_md(chat_id, text, markup, _ledger=_ledger)
-            return
+    def deliver_reply(self, chat_id, text, markup=None, stem="muse-reply", _ledger=None):
         if needs_document(text):
-            preview = text[:1500].rstrip() + "\n\n…（完整回复见附件）"
-            try:
-                self.edit(chat_id, msg_id, preview)
-            except Exception as e:  # noqa: BLE001 - a placeholder can be deleted by Telegram
-                log.warning("reply placeholder edit failed; sending full reply: %s", e)
-                try:
-                    self.send_doc_or_text(chat_id, doc_name(stem, text), text,
-                                          caption="Muse 的完整回复", markup=markup, _ledger=_ledger)
-                except Exception:
-                    log.exception("full reply fallback send failed chat=%s", chat_id)
-                    raise
-                return
             self.send_doc_or_text(chat_id, doc_name(stem, text), text,
-                                  caption="Muse 的完整回复", markup=markup,
-                                  preview_msg_id=msg_id, _ledger=_ledger)
-            return
-        pieces = split_text(text)
-        try:
-            self.edit(chat_id, msg_id, pieces[0], markup if len(pieces) == 1 else None)
-        except Exception as e:  # noqa: BLE001 - preserve the reply if the bubble vanished
-            log.warning("reply placeholder edit failed; sending full reply: %s", e)
-            try:
-                self.send_md(chat_id, text, markup, _ledger=_ledger)
-            except Exception:
-                log.exception("full reply fallback send failed chat=%s", chat_id)
-                raise
-            return
-        if _ledger:
-            self.mark_ledger_sent(_ledger["session_id"], _ledger["seq"], chat_id=chat_id,
-                                  profile=_ledger["profile"], chunk=0,
-                                  complete=len(pieces) == 1)
-        for i, piece in enumerate(pieces[1:], 1):
-            self.send_md(chat_id, piece, markup if i == len(pieces) - 1 else None,
-                         _ledger=_ledger, _chunk_offset=i,
-                         _complete_ledger=i == len(pieces) - 1)
+                                  caption="Muse 的完整回复", markup=markup, _ledger=_ledger)
+        else:
+            self.send_md(chat_id, text, markup, _ledger=_ledger)
 
     def _turn_delivered_seqs(self, turn, replies, evs, upto):
         delivered = {int(reply["seq"]) for reply in replies if reply.get("seq") is not None}
+        delivered.update(turn.live_matched)     # sent live, matched back in history
         for seq, resource in media_from_events(evs, turn.user_seq or 0, upto):
             if self.media_sent(turn.chat_id, turn.session_id, seq, resource, turn.profile):
                 delivered.add(int(seq))
@@ -3232,6 +3270,20 @@ class Bot:
         self.notify("\n".join(lines), silent=True, html=False)
 
     # -- main loop -------------------------------------------------------------
+    def cleanup_stale_status(self):
+        """Delete status bubbles a previous run left in the chat."""
+        saved = dict(self.state.get("status_msgs") or {})
+        if not saved:
+            return
+        for chat, mid in saved.items():
+            try:
+                self.api.call("deleteMessage", chat_id=int(chat), message_id=mid)
+                log.info("cleaned stale status message chat=%s id=%s", chat, mid)
+            except Exception as e:  # noqa: BLE001 - it is fine if it is already gone
+                log.debug("stale status already gone chat=%s: %s", chat, e)
+        self.state["status_msgs"] = {}
+        self.save_state()
+
     def register_commands(self):
         try:
             self.api.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
@@ -3271,6 +3323,7 @@ class Bot:
         me = self.api.call("getMe")
         log.info("bot @%s up (muse-cli %s, profile %s, owner %s, %d allowed)",
                  me.get("username"), __version__, self.profile, self.owner, len(self.allowed))
+        self.cleanup_stale_status()
         self.register_commands()
         self.muse.warm()           # first message should not pay for connect + handshake
         self.muse.start_heartbeat()

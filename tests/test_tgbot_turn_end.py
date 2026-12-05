@@ -59,6 +59,35 @@ def _line(name, payload):
     return json.dumps({"event": name, "payload": payload})
 
 
+def test_later_turn_does_not_redeliver_a_completed_reply(env):
+    bot = env.bot
+    bot.turn_history = lambda _turn: []
+    first = _turn(bot)
+    first.session_id = "same-session"
+    first.user_seq = 100
+    first.msg_id = 500
+    bot.finish_turn(first, {"outcome": "done", "replies": [
+        {"seq": 101, "text": "R1 from the first turn"},
+    ]})
+    assert bot.ledger_sent("same-session", 101, chat_id=OWNER)
+
+    second = _turn(bot)
+    second.session_id = "same-session"
+    second.user_seq = 102
+    second.msg_id = 501
+    before = len(env.tg.calls)
+    bot.finish_turn(second, {"outcome": "done", "replies": [
+        {"seq": 101, "text": "R1 from the first turn"},
+        {"seq": 103, "text": "R2 from the second turn"},
+    ]})
+
+    delivered = [params.get("text", "") for method, params in env.tg.calls[before:]
+                 if method in ("sendMessage", "editMessageText")]
+    assert not any("R1 from the first turn" in text for text in delivered)
+    assert sum("R2 from the second turn" in text for text in delivered) == 1
+    assert bot.ledger_sent("same-session", 103, chat_id=OWNER)
+
+
 def test_part_key_unifies_message_id_and_message_seq():
     """A message whose start carries message_id and whose appends/done carry
     message_seq is ONE part: no duplicate, no truncation on resubscription."""
@@ -346,6 +375,137 @@ def test_preview_edit_failure_retains_latest_text_for_next_tick(env, monkeypatch
     assert any("preview edit failed" in message for message in caplog.messages)
 
 
+def test_status_and_body_previews_use_separate_messages_and_update_in_place(env):
+    turn = _turn(env.bot)
+    turn.bot = env.bot
+    turn.status_msg_id = 700
+    turn.preview_can_recreate = True
+    turn.status = "Checking invite page"
+    turn.parts["m1"] = "The invite is valid."
+    turn.dirty = True
+
+    turn.maybe_edit(force=True)
+    body_id = turn.msg_id
+    assert body_id is not None and body_id != turn.status_msg_id
+    status_edit = env.tg.sent("editMessageText")[-1]
+    body_send = env.tg.sent("sendMessage")[-1]
+    assert status_edit["message_id"] == turn.status_msg_id
+    assert "Checking invite page" in status_edit["text"]
+    assert "The invite is valid." not in status_edit["text"]
+    assert body_send["text"] == "The invite is valid."
+    assert "Checking invite page" not in body_send["text"]
+
+    turn.status = "Opening the destination"
+    turn.parts["m1"] = "The invite is valid. Welcome!"
+    turn.dirty = True
+    turn.maybe_edit(force=True)
+    edits = env.tg.sent("editMessageText")
+    assert [p["message_id"] for p in edits] == [turn.status_msg_id, turn.status_msg_id, body_id]
+    assert "Opening the destination" in edits[-2]["text"]
+    assert "The invite is valid. Welcome!" not in edits[-2]["text"]
+    assert edits[-1]["text"] == "The invite is valid. Welcome!"
+    assert "Opening the destination" not in edits[-1]["text"]
+
+
+def test_finish_turn_deletes_status_after_final_reply_delivery(env):
+    turn = _turn(env.bot)
+    turn.bot = env.bot
+    turn.status_msg_id = 701
+    status_id = turn.status_msg_id
+    turn.user_seq = 100
+    env.bot.turn_history = lambda _turn: []
+
+    env.bot.finish_turn(turn, {"outcome": "done", "replies": [
+        {"seq": 101, "text": "The final answer."},
+    ]})
+
+    methods = [method for method, _params in env.tg.calls]
+    delete_index = methods.index("deleteMessage")
+    delivery_index = next(i for i, (method, params) in enumerate(env.tg.calls)
+                          if method == "sendMessage" and params.get("text") == "The final answer.")
+    assert delivery_index < delete_index
+    assert env.tg.calls[delete_index][1]["message_id"] == status_id
+
+
+def test_status_delete_failure_uses_fallback_and_warns(env, monkeypatch, caplog):
+    turn = _turn(env.bot)
+    turn.bot = env.bot
+    turn.status_msg_id = 702
+    status_id = turn.status_msg_id
+    turn.user_seq = 100
+    env.bot.turn_history = lambda _turn: []
+    original = env.tg.call
+
+    def fail_delete(method, _http_timeout=None, _retries=None, **params):
+        if method == "deleteMessage":
+            raise TelegramError(method, 400, "cannot delete")
+        return original(method, _http_timeout, _retries, **params)
+
+    monkeypatch.setattr(env.tg, "call", fail_delete)
+    with caplog.at_level("WARNING", logger="muse_cli.telegram"):
+        env.bot.finish_turn(turn, {"outcome": "done", "replies": [
+            {"seq": 101, "text": "The final answer."},
+        ]})
+
+    fallback = [p for p in env.tg.sent("editMessageText")
+                if p.get("message_id") == status_id]
+    assert fallback[-1]["text"] == "⬆️"
+    assert any("deleteMessage failed" in message for message in caplog.messages)
+
+
+def test_turn_error_cleans_status_after_body_error_delivery(env):
+    turn = _turn(env.bot)
+    turn.bot = env.bot
+    turn.msg_id = 705
+    turn.status_msg_id = 706
+
+    env.bot._turn_error(turn, "Muse could not finish this turn.")
+
+    methods = [method for method, _params in env.tg.calls]
+    assert methods.index("editMessageText") < methods.index("deleteMessage")
+    assert env.tg.calls[-1][1]["message_id"] == 706
+    assert 706 not in env.tg.messages
+    assert env.tg.messages[705]["text"] == "Muse could not finish this turn."
+
+
+def test_status_is_cleaned_even_if_final_delivery_raises(env, monkeypatch):
+    turn = _turn(env.bot)
+    turn.status_msg_id = 707
+
+    def fail(_turn, _result):
+        raise RuntimeError("delivery failed")
+
+    monkeypatch.setattr(env.bot, "_finish_turn", fail)
+    with pytest.raises(RuntimeError, match="delivery failed"):
+        env.bot.finish_turn(turn, {"outcome": "done", "replies": []})
+
+    assert env.tg.sent("deleteMessage")[-1]["message_id"] == 707
+    assert not turn.delivering
+
+
+def test_live_media_keeps_status_message_and_splits_body_preview(env, monkeypatch):
+    turn = _turn(env.bot)
+    turn.bot = env.bot
+    turn.status_msg_id = 703
+    turn.msg_id = 704
+    turn.parts["m1"] = "Before the image"
+    turn.status = "Generating image"
+    monkeypatch.setattr(env.bot, "media_sent", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(env.bot, "send_media", lambda *_args, **_kwargs: None)
+
+    env.bot._send_live(turn, {"path": "image.png"}, None, 101)
+
+    assert turn.status_msg_id == 703
+    assert turn.bubbles == [704]
+    assert turn.msg_id is None
+    assert not any(method == "deleteMessage" and params.get("message_id") == 703
+                   for method, params in env.tg.calls)
+    edits = env.tg.sent("editMessageText")
+    assert any(p["message_id"] == 703 and "Generating image" in p["text"] for p in edits)
+    assert any(p["message_id"] == 704 and p["text"] == "Before the image" for p in edits)
+    assert all("Generating image" not in p["text"] for p in edits if p["message_id"] == 704)
+
+
 def test_preview_stops_after_bounded_consecutive_failures(env, monkeypatch, caplog):
     turn = _turn(env.bot)
     turn.bot = env.bot
@@ -394,6 +554,7 @@ def test_preview_bubble_rebuilds_after_media_and_elapsed_time_continues(env, mon
     now = [100.0]
     monkeypatch.setattr(env.bot, "clock", lambda: now[0])
     turn = tgbot.Turn(env.bot, OWNER, None, "Main")
+    turn.status_msg_id = 705
     turn.preview_can_recreate = True
     turn.msg_id = None
     turn.parts["m1"] = "after the photo"
@@ -406,8 +567,10 @@ def test_preview_bubble_rebuilds_after_media_and_elapsed_time_continues(env, mon
     turn.dirty = True
     turn.maybe_edit(force=True)
 
-    assert env.tg.sent("editMessageText")[-1]["message_id"] == turn.msg_id
-    assert "3s" in env.tg.sent("editMessageText")[-1]["text"]
+    status_edit = [p for p in env.tg.sent("editMessageText")
+                   if p["message_id"] == turn.status_msg_id][-1]
+    assert "3s" in status_edit["text"]
+    assert env.tg.sent("editMessageText")[-1]["message_id"] == turn.status_msg_id
     assert "after the photo" in sent["text"]
 
 

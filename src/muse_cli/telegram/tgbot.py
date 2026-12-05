@@ -306,7 +306,7 @@ class Timing:
 
 # -- one Muse turn ---------------------------------------------------------------
 class Turn:
-    """A message the bot sent to Muse, streamed into one Telegram message."""
+    """A message sent to Muse, with separate body and status Telegram messages."""
 
     def __init__(self, bot, chat_id, session_id, title):
         self.bot = bot
@@ -316,6 +316,7 @@ class Turn:
         self.profile = getattr(bot, "profile", None)
         self.muse = getattr(bot, "muse", None)
         self.msg_id = None
+        self.status_msg_id = None
         self.user_seq = None
         self.parts = collections.OrderedDict()   # message id -> text so far
         self.status = "⏳ Muse 正在处理…"
@@ -323,6 +324,7 @@ class Turn:
         self.last_edit = 0.0
         self.last_delta = 0.0
         self.shown = None
+        self.status_shown = None
         self.dirty = False
         self.preview_can_recreate = False
         self.preview_failures = 0
@@ -423,7 +425,7 @@ class Turn:
             tm.mark("first_delta")
         elif name == "delta.presentation":
             tm.mark("presentation_seen")
-            if self.msg_id is not None or self.bubbles:
+            if self.msg_id is not None or self.status_msg_id is not None or self.bubbles:
                 try:
                     self.bot.live_media(self, ev)
                 except Exception as e:  # noqa: BLE001
@@ -489,15 +491,22 @@ class Turn:
             texts = [t[self.frozen.get(k, 0):] for k, t in self.parts.items()]
         return clean_text("\n\n".join(t for t in texts if t.strip()).strip())
 
-    def render(self):
+    def render_body(self):
         body = self.body()
         if len(body) > 3300:
             body = "…" + body[-3300:]
+        return body
+
+    def render_status(self):
         elapsed = fmt_secs(self.bot.clock() - self.started)
-        return (body + "\n\n" if body else "") + f"{self.status} · {elapsed}"
+        return f"{self.status} · {elapsed}"
+
+    def render(self):
+        """The body preview only; status is rendered into its own message."""
+        return self.render_body()
 
     def maybe_edit(self, force=False):
-        if self.finished or self.preview_stopped:
+        if self.finished:
             return
         now = self.bot.clock()
         interval = max(PREVIEW_MIN_INTERVAL, self.bot.edit_interval)
@@ -506,50 +515,62 @@ class Turn:
         with self.edit_lock:
             if self.finished:       # the final reply owns the message now
                 return
-            text = self.render()
-            if self.msg_id is None and not self.preview_can_recreate:
-                return
-            if self.msg_id is not None and text == self.shown:
-                self.dirty = False
-                return
-            try:
-                if self.msg_id is None:
-                    key = f"preview:{self.chat_id}"
-                    call_replaceable = getattr(self.bot.api, "call_replaceable", None)
-                    if call_replaceable:
-                        result = call_replaceable("sendMessage", replace_key=key,
-                                                  chat_id=self.chat_id, text=text)
-                    else:
-                        result = self.bot.api.call("sendMessage", chat_id=self.chat_id, text=text)
-                    self.msg_id = result["message_id"]
-                else:
-                    self.bot.edit_plain(self.chat_id, self.msg_id, text,
-                                        replaceable_key=f"preview:{self.chat_id}:{self.msg_id}")
-            except Exception as error:  # noqa: BLE001 - previews retry without losing state
-                self.dirty = True
-                description = str(getattr(error, "description", error)).lower()
-                if any(term in description for term in (
-                        "message to edit not found", "message can't be edited",
-                        "message identifier is not specified")):
-                    self.msg_id = None
-                    self.shown = None
-                    self.preview_can_recreate = True
+            status = self.render_status()
+            status_failed = False
+            if self.status_msg_id is not None and status != self.status_shown:
+                try:
+                    self.bot.edit_plain(
+                        self.chat_id, self.status_msg_id, status,
+                        replaceable_key=f"status-preview:{self.chat_id}:{self.status_msg_id}")
+                    self.status_shown = status
+                    self.last_edit = now
+                except Exception as error:  # noqa: BLE001 - retry status on the next tick
+                    status_failed = True
+                    log.warning("status preview edit failed chat=%s: %s", self.chat_id, error)
+
+            text = "" if self.preview_stopped else self.render_body()
+            if text and (self.msg_id is not None or self.preview_can_recreate):
+                if self.msg_id is None or text != self.shown:
+                    try:
+                        if self.msg_id is None:
+                            key = f"preview:{self.chat_id}"
+                            call_replaceable = getattr(self.bot.api, "call_replaceable", None)
+                            if call_replaceable:
+                                result = call_replaceable("sendMessage", replace_key=key,
+                                                          chat_id=self.chat_id, text=text)
+                            else:
+                                result = self.bot.api.call("sendMessage", chat_id=self.chat_id,
+                                                           text=text)
+                            self.msg_id = result["message_id"]
+                        else:
+                            self.bot.edit_plain(
+                                self.chat_id, self.msg_id, text,
+                                replaceable_key=f"preview:{self.chat_id}:{self.msg_id}")
+                    except Exception as error:  # noqa: BLE001 - previews retry without losing state
+                        self.dirty = True
+                        description = str(getattr(error, "description", error)).lower()
+                        if any(term in description for term in (
+                                "message to edit not found", "message can't be edited",
+                                "message identifier is not specified")):
+                            self.msg_id = None
+                            self.shown = None
+                            self.preview_can_recreate = True
+                            self.preview_failures = 0
+                            log.warning("preview bubble is unavailable chat=%s: %s", self.chat_id, error)
+                            return
+                        self.preview_failures += 1
+                        log.warning("preview edit failed chat=%s attempt=%d/%d: %s", self.chat_id,
+                                    self.preview_failures, MAX_PREVIEW_FAILURES, error)
+                        if self.preview_failures >= MAX_PREVIEW_FAILURES:
+                            self.preview_stopped = True
+                            self.dirty = False
+                            log.warning("preview stopped after %d consecutive failures chat=%s",
+                                        self.preview_failures, self.chat_id)
+                        return
+                    self.shown = text
+                    self.last_edit = now
                     self.preview_failures = 0
-                    log.warning("preview bubble is unavailable chat=%s: %s", self.chat_id, error)
-                    return
-                self.preview_failures += 1
-                log.warning("preview edit failed chat=%s attempt=%d/%d: %s", self.chat_id,
-                            self.preview_failures, MAX_PREVIEW_FAILURES, error)
-                if self.preview_failures >= MAX_PREVIEW_FAILURES:
-                    self.preview_stopped = True
-                    self.dirty = False
-                    log.warning("preview stopped after %d consecutive failures chat=%s",
-                                self.preview_failures, self.chat_id)
-                return
-            self.dirty = False
-            self.last_edit = now
-            self.shown = text
-            self.preview_failures = 0
+            self.dirty = status_failed
 
     def finish(self):
         """Stop streaming edits; waits for one in flight so it cannot overwrite the reply."""
@@ -1200,15 +1221,21 @@ class Bot:
                     pass
             with turn.edit_lock:
                 body = turn.body()
-                if turn.msg_id is not None:
-                    if body:
-                        try:
+                if body:
+                    try:
+                        if turn.msg_id is None:
+                            preview = turn.render_body()
+                            turn.msg_id = self.send(chat_id, preview, html=False)
+                            turn.shown = preview
+                            turn.bubble_text[turn.msg_id] = preview
+                        else:
                             self.deliver_reply(chat_id, turn.msg_id, body)
                             turn.bubble_text[turn.msg_id] = body
-                        except Exception as e:  # noqa: BLE001
-                            log.warning("freeze preview edit failed: %s", e)
-                    else:
-                        self.drop_status_bubble(chat_id, turn.msg_id, "🖼 " + (media_label(r) or media_name(r)))
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("freeze preview edit failed: %s", e)
+                elif turn.msg_id is not None:
+                    self.drop_status_bubble(chat_id, turn.msg_id,
+                                            "🖼 " + (media_label(r) or media_name(r)))
                 turn.bubbles.append(turn.msg_id if body else None)
                 with turn.lock:
                     for k, v in turn.parts.items():
@@ -1233,13 +1260,9 @@ class Bot:
         finally:
             with turn.edit_lock:
                 turn.preview_can_recreate = True
-                if turn.msg_id is None and not turn.finished:
-                    try:
-                        turn.msg_id = self.api.call("sendMessage", chat_id=chat_id,
-                                                    text=turn.render())["message_id"]
-                        turn.shown = None
-                    except Exception as e:  # noqa: BLE001
-                        log.warning("new preview bubble failed chat=%s: %s", chat_id, e)
+            if not turn.finished:
+                turn.dirty = True
+                turn.maybe_edit(force=True)
 
     def send_doc_or_text(self, chat_id, name, text, caption=None, markup=None, html="md",
                          preview_msg_id=None, _ledger=None):
@@ -1627,8 +1650,9 @@ class Bot:
                 mid = self.api.call("sendMessage", chat_id=chat_id,
                                     text="⏳ 正在发送给 Muse…")["message_id"]
                 with turn.edit_lock:
-                    if turn.msg_id is None and not turn.finished:
-                        turn.msg_id = mid
+                    if turn.status_msg_id is None and not turn.finished:
+                        turn.status_msg_id = mid
+                        turn.preview_can_recreate = True
                         turn.timing.mark("bubble_sent")
                         return
                 self.drop_status_bubble(chat_id, mid, "⬆️")
@@ -1699,8 +1723,9 @@ class Bot:
         log.info("turn resume chat=%s session=%s after_seq=%s", chat_id, session_id or MAIN, after_seq)
         try:
             try:
-                turn.msg_id = self.api.call("sendMessage", chat_id=chat_id,
-                                            text="⏳ Muse 正在继续处理…")["message_id"]
+                turn.status_msg_id = self.api.call("sendMessage", chat_id=chat_id,
+                                                   text="⏳ Muse 正在继续处理…")["message_id"]
+                turn.preview_can_recreate = True
             except (TelegramError, OSError, TimeoutError) as e:
                 log.warning("resume status bubble failed: %s", e)
             self._follow(turn, after_seq, require_running=False)
@@ -1716,12 +1741,14 @@ class Bot:
     def _turn_error(self, turn, text):
         turn.finish()
         try:
-            if turn.msg_id:
+            if turn.msg_id is not None:
                 self.edit(turn.chat_id, turn.msg_id, text, html=False)
             else:
                 self.send(turn.chat_id, text, html=False)
         except Exception:  # noqa: BLE001
             pass
+        finally:
+            self._cleanup_turn_status(turn)
 
     def _early_events(self, turn, gw):
         """Subscribe before the message is sent: Muse's status shows while the
@@ -1802,12 +1829,25 @@ class Bot:
             with delivery_lock:
                 self._finish_turn(turn, res)
         finally:
-            turn.delivering = False
+            try:
+                self._cleanup_turn_status(turn)
+            finally:
+                turn.delivering = False
+
+    def _cleanup_turn_status(self, turn):
+        status_id = turn.status_msg_id
+        if status_id is None or status_id == turn.msg_id:
+            return
+        turn.status_msg_id = None
+        try:
+            self.drop_status_bubble(turn.chat_id, status_id, "⬆️")
+        except Exception as e:  # noqa: BLE001 - reply delivery must not fail on status cleanup
+            log.warning("status bubble cleanup failed chat=%s: %s", turn.chat_id, e)
 
     def _finish_turn(self, turn, res):
         chat_id = turn.chat_id
         outcome = res.get("outcome")
-        replies = _delivery_replies(res.get("replies"))
+        replies = self._unsent_replies(turn, res.get("replies"))
         log.info("deliver replies chat=%s seqs=%s lengths=%s", chat_id,
                  [r.get("seq") for r in replies], [len(r["text"]) for r in replies])
         notes = []
@@ -1897,7 +1937,7 @@ class Bot:
         stem = f"muse-reply-{turn.user_seq}"
         live = {p: i for i, p in enumerate(turn.live_order)}
         shown = media_from_events(evs, turn.user_seq or 0)
-        replies = _delivery_replies(res.get("replies"))
+        replies = self._unsent_replies(turn, res.get("replies"))
         items = sorted([(r.get("seq") or 0, 0, "text", r) for r in replies]
                        + [(q, 1, "media", r) for q, r in shown], key=lambda x: (x[0], x[1]))
         groups = [[] for _ in range(len(turn.live_order) + 1)]
@@ -1971,11 +2011,17 @@ class Bot:
             log.warning("turn history failed: %s", e)
             return []
 
+    def _unsent_replies(self, turn, replies):
+        return [reply for reply in _delivery_replies(replies)
+                if reply.get("seq") is None or not self.ledger_sent(
+                    turn.session_id, reply["seq"], chat_id=turn.chat_id,
+                    profile=turn.profile)]
+
     def deliver_interleaved(self, turn, replies, media, notes, markup, stem, reply_offset=0):
         """Text replies and media in Muse's order: text before an image goes in
         the streamed message, the image follows, later text after it."""
         chat_id = turn.chat_id
-        replies = _delivery_replies(replies)
+        replies = self._unsent_replies(turn, replies)
         items = sorted([(r.get("seq") or 0, 0, "text", r["text"]) for r in replies]
                        + [(q, 1, "media", r) for q, r in media], key=lambda x: (x[0], x[1]))
         segs = []

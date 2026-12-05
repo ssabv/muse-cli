@@ -736,8 +736,8 @@ def test_finish_split_sends_replies_and_late_media_in_sequence(env, monkeypatch)
     monkeypatch.setattr(bot, "send_md", record_send)
     monkeypatch.setattr(bot, "send_media", lambda _chat, _sid, seq, _r, **_kw:
                         events.append(("media", seq)))
-    monkeypatch.setattr(bot, "media_sent", lambda _chat, _sid, _seq, resource, _profile=None:
-                        resource["path"] == live["path"])
+    monkeypatch.setattr(bot, "media_sent", lambda _chat, _sid, _seq, resource, _profile=None,
+                        turn_seq=None: resource["path"] == live["path"])
     bot.finish_split(turn, [
         {"seq": 101, "text": "group first"}, {"seq": 103, "text": "group extra"},
         {"seq": 105, "text": "after late media"},

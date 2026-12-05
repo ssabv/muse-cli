@@ -271,7 +271,7 @@ _uid = iter(range(1, 10**6))
 
 
 def msg(text=None, user=OWNER, **extra):
-    m = {"message_id": next(_uid), "from": {"id": user}, "chat": {"id": user}}
+    m = {"message_id": next(_uid), "from": {"id": user}, "chat": {"id": user, "type": "private"}}
     if text is not None:
         m["text"] = text
     m.update(extra)
@@ -282,7 +282,7 @@ def press(env, label, user=OWNER):
     data = env.tg.buttons()[label]
     env.bot.handle_update({"update_id": next(_uid), "callback_query": {
         "id": "cq", "from": {"id": user}, "data": data,
-        "message": {"message_id": 1, "chat": {"id": user}}}})
+        "message": {"message_id": 1, "chat": {"id": user, "type": "private"}}}})
 
 
 # -- security ---------------------------------------------------------------------------
@@ -291,6 +291,14 @@ def test_strangers_get_no_reply_and_reach_nothing(env):
     env.bot.handle_update(msg("/status", user=STRANGER))
     env.bot.handle_update({"update_id": 1, "callback_query": {"id": "q", "from": {"id": STRANGER},
                                                               "data": "c:x", "message": {}}})
+    assert env.tg.calls == []
+    assert env.s.calls == []
+
+
+@pytest.mark.parametrize("chat_type", ["group", "supergroup", "channel"])
+def test_non_private_chats_are_ignored(env, chat_type):
+    update = msg("hello", chat={"id": -100, "type": chat_type})
+    env.bot.handle_update(update)
     assert env.tg.calls == []
     assert env.s.calls == []
 
@@ -491,9 +499,18 @@ def test_md_to_html_escapes():
 
 
 def test_files_from_turn_are_sent(env):
-    env.s.reply_extra = {"data": {"images": [{"path": "sandbox://workspace/cat.png", "byte_len": 10}]}}
+    path = "sandbox://workspace/cat.png"
+    env.s.reply_extra = {"data": {"images": [{"path": path, "byte_len": len(b"FILE:" + path.encode())}]}}
     env.bot.handle_update(msg("draw a cat"))
     assert env.tg.docs[-1]["name"] == "cat.png" and env.tg.docs[-1]["kind"] == "photo"
+
+
+def test_media_length_mismatch_releases_claim_and_does_not_send(env):
+    resource = {"path": "sandbox://workspace/truncated.bin", "byte_len": 999}
+    env.bot.send_media(OWNER, None, 123, resource)
+    assert not env.tg.docs
+    assert not env.bot.media_sent(OWNER, None, 123, resource)
+    assert "/files" in env.tg.texts()[-1] and "重试" in env.tg.texts()[-1]
 
 
 # -- questions and buttons -------------------------------------------------------------------
@@ -527,7 +544,8 @@ def test_plain_question_gets_generic_buttons_and_free_text_reply(env):
 
 def test_expired_button(env):
     env.bot.handle_update({"update_id": 5, "callback_query": {"id": "q", "from": {"id": OWNER},
-                                                              "data": "c:nope", "message": {}}})
+                                                              "data": "c:nope", "message": {
+                                                                  "chat": {"id": OWNER, "type": "private"}}}})
     assert env.tg.sent("answerCallbackQuery")[-1]["text"] == "这个按钮已过期，请重新运行命令。"
 
 
@@ -631,6 +649,17 @@ def test_turn_with_autoapprove_off_shows_buttons_and_resumes(env):
     assert env.tg.sent("editMessageText")[-1]["text"] == "cloned"     # the resumed turn finished
     env.bot.handle_update(msg("/autoapprove on"))
     assert env.bot.auto_approve and json.load(open(cli.CONFIG_FILE))["auto_approve"] == "always"
+
+
+def test_autoapprove_env_and_config_off_override_telegram_default(env, monkeypatch):
+    cfg = cli.load_config()
+    cfg["auto_approve"] = "off"
+    cli.save_config(cfg)
+    assert env.bot.auto_approve is False
+    monkeypatch.setenv("MUSE_AUTO_APPROVE", "always")
+    assert env.bot.auto_approve is True
+    monkeypatch.setenv("MUSE_AUTO_APPROVE", "off")
+    assert env.bot.auto_approve is False
 
 
 def test_background_approvals(env):
@@ -1166,11 +1195,41 @@ def test_stop_in_side_chat_and_idle(env):
 
 
 def test_queue_while_busy(env):
-    env.bot.turns[OWNER] = tgbot.Turn(env.bot, OWNER, None, "main chat")
-    env.bot.workers[OWNER] = object()
-    env.bot.handle_update(msg("second"))
-    assert "已排队" in env.tg.sent()[-1]["text"]
-    assert [j[:2] for j in env.bot.queues[OWNER]] == [("text", "second")]
+    import threading
+
+    bot = env.bot
+    original = tgbot.Turn(bot, OWNER, None, "main chat")
+    original.profile = bot.profile
+    bot.register_turn(original)
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    dispatched = []
+
+    def run_turn(chat_id, text, t_recv, profile, cfg, session_id, title):
+        turn = tgbot.Turn(bot, chat_id, session_id, title)
+        turn.profile = profile
+        bot.register_turn(turn)
+        dispatched.append((turn, text, profile, session_id, title))
+        if len(dispatched) == 2:
+            started.set()
+        release.wait(5)
+        turn.finished = True
+        bot.unregister_turn(turn)
+        if len([t for t, *_ in dispatched if t.finished]) == 2:
+            finished.set()
+
+    bot.set_chat(OWNER, "T7", "bound chat")
+    env.bot.run_turn = run_turn
+    bot.handle_update(msg("interjection one"))
+    bot.handle_update(msg("interjection two"))
+    assert started.wait(5)
+    assert len(dispatched) == 2 and not bot.queues[OWNER]
+    assert bot.turns[OWNER] is dispatched[-1][0]
+    assert all(item[3:] == ("T7", "bound chat") for item in dispatched)
+    assert original in bot.inflight_turns
+    release.set()
+    assert finished.wait(5)
+    assert bot.active_turn(OWNER) is original
+    bot.unregister_turn(original)
 
 
 # -- profiles --------------------------------------------------------------------------------
@@ -1250,6 +1309,17 @@ def test_background_messages_forwarded_once(env):
     env.s.events[None][-1]["payload"]["status"] = "completed"
     env.bot.check_background(None)
     assert "still writing" in env.tg.sent()[-1]["text"] and len(env.tg.sent()) == 2
+
+
+def test_background_forward_only_completed_non_self_replies(env):
+    env.bot.check_background(None)
+    env.s.add(None, "message.assistant", "valid reply")
+    env.s.add(None, "message.assistant", "proactive", reply_to_message_id="m102")
+    env.s.add(None, "message.assistant", "interrupted draft", status="interrupted")
+    env.bot.check_background(None)
+    texts = [p.get("text", "") for p in env.tg.sent()]
+    assert sum("valid reply" in text for text in texts) == 1
+    assert not any("proactive" in text or "interrupted draft" in text for text in texts)
 
 
 def test_background_skips_busy_session(env):
@@ -1349,6 +1419,15 @@ def test_missing_status_bubble_still_delivers_reply(env, monkeypatch):
     assert not env.tg.sent("editMessageText")
 
 
+def test_failed_placeholder_edit_falls_back_to_new_full_reply(env, monkeypatch):
+    def fail_edit(chat_id, message_id, text, markup=None):
+        raise TelegramError("editMessageText", 400, "message to edit not found")
+
+    monkeypatch.setattr(env.bot, "edit", fail_edit)
+    env.bot.deliver_reply(OWNER, 999, "full reply")
+    assert env.tg.texts() == ["full reply"]
+
+
 def test_markup_expansion_preserves_formatting_and_all_text(env):
     text = "**" + "<" * 2400 + "**"
     env.bot.send_md(OWNER, text)
@@ -1390,12 +1469,48 @@ def test_cookies_via_login(env):
     assert "登录验证成功" in env.tg.sent()[-1]["text"]
 
 
+def test_invalid_candidate_cookies_do_not_replace_working_login(env):
+    from muse_cli.gateway import AuthError
+
+    with open(cli.COOKIES_FILE, "w") as f:
+        f.write("hatch_sess=working")
+
+    def reject_candidate(cfg):
+        raise AuthError("candidate cookies rejected")
+
+    env.bot.muse.connector = reject_candidate
+    env.bot.handle_update(msg("/login"))
+    env.bot.handle_update(msg("hatch_sess=invalid"))
+    assert open(cli.COOKIES_FILE).read() == "hatch_sess=working"
+
+
+def test_queued_message_keeps_enqueue_time_profile_and_session(env, monkeypatch):
+    bot = env.bot
+    bot.set_chat(OWNER, "original-session", "Original title")
+    profile = bot.profile
+    dispatched = []
+
+    def capture(chat_id, text, t_recv=None, profile=None, cfg=None, session_id=None, title=None):
+        dispatched.append((profile, session_id, title, text))
+
+    monkeypatch.setattr(bot, "run_turn", capture)
+    drain = bot._drain
+    monkeypatch.setattr(bot, "_drain", lambda chat_id: None)
+    bot.enqueue(OWNER, ("text", "queued text", 123.0))
+    monkeypatch.setattr(bot, "_drain", drain)
+    bot.set_chat(OWNER, "later-session", "Later title")
+    bot._drain(OWNER)
+    assert dispatched == [(profile, "original-session", "Original title", "queued text")]
+
+
 def test_poll_loop_survives_bad_update(env, monkeypatch):
-    ups = [{"update_id": 10, "message": {"message_id": 1, "from": {"id": OWNER}, "chat": {"id": OWNER},
-                                         "text": "/help"}},
+    ups = [{"update_id": 10, "message": {"message_id": 1, "from": {"id": OWNER},
+                                          "chat": {"id": OWNER, "type": "private"},
+                                          "text": "/help"}},
            {"update_id": 11, "message": {"from": {"id": OWNER}}},            # malformed
-           {"update_id": 12, "message": {"message_id": 2, "from": {"id": OWNER}, "chat": {"id": OWNER},
-                                         "text": "/help"}}]
+           {"update_id": 12, "message": {"message_id": 2, "from": {"id": OWNER},
+                                          "chat": {"id": OWNER, "type": "private"},
+                                          "text": "/help"}}]
     real = env.tg.call
     env.tg.call = lambda method, **p: ups if method == "getUpdates" else real(method, **p)
     off, hint = env.bot.poll_once(None)
@@ -1698,72 +1813,82 @@ def test_finished_turn_still_cleaning_up_does_not_say_queued(env):
     assert [j[:2] for j in env.bot.queues[OWNER]] == [("text", "next")]
 
 
-def test_queue_self_heals_when_server_says_idle(env):
-    """A turn the bot still thinks is running is asked to re-check the server;
-    when it ends, the new message goes out with no "已排队" notice."""
-    import threading
+def test_interjection_dispatches_while_another_turn_is_active(env):
     t = tgbot.Turn(env.bot, OWNER, None, "main chat")
     env.bot.turns[OWNER] = t
     env.bot.workers[OWNER] = object()
-
-    def fake_follow():                     # stands in for run_wait polling take_recheck()
-        while not t.take_recheck():
-            pass
-        t.finished = True
-    th = threading.Thread(target=fake_follow)
-    th.start()
+    dispatched = []
+    env.bot._start_turn_job = lambda chat_id, job: dispatched.append((chat_id, job))
     env.bot.handle_update(msg("Bạn là models gì"))
-    th.join(2)
-    assert t.finished
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == OWNER
+    assert dispatched[0][1][:2] == ("text", "Bạn là models gì")
+    assert not t.recheck_requested
+    assert not env.bot.queues[OWNER]
     assert not any("已排队" in (x or "") for x in env.tg.texts())
 
 
-def test_queue_notice_when_muse_really_busy(env):
+def test_busy_turn_does_not_queue_or_recheck_an_interjection(env):
     t = tgbot.Turn(env.bot, OWNER, None, "main chat")
     env.bot.turns[OWNER] = t
     env.bot.workers[OWNER] = object()
+    dispatched = []
+    env.bot._start_turn_job = lambda chat_id, job: dispatched.append((chat_id, job))
     env.bot.handle_update(msg("second"))
-    assert t.recheck_requested                   # it asked for a server re-check first
-    assert "已排队" in env.tg.sent()[-1]["text"]
+    assert [job[1] for _chat, job in dispatched] == ["second"]
+    assert not t.recheck_requested
+    assert not env.bot.queues[OWNER]
+    assert not any("已排队" in (x or "") for x in env.tg.texts())
 
 
-def test_threaded_stuck_turn_is_rescued_by_next_message(home, monkeypatch):
-    """End to end on the real threaded path: the live completion is missed, the
-    watchdog is far away, and the user's next message triggers the re-check;
-    both messages reach Muse and both turns end."""
+def test_threaded_interjection_reaches_muse_without_waiting_for_active_turn(home, monkeypatch):
+    """A new message reaches Muse immediately while its predecessor is still active."""
+    import threading
     import time as _t
     monkeypatch.setattr(tgbot, "WATCHDOG", 120)
-    monkeypatch.setattr(tgbot, "QUEUE_RECHECK", 5)
     server, tg = Server(), FakeTelegram()
-    first = []
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    release_second = threading.Event()
+    scripts = []
 
     def script(sid):
-        if not first:
-            first.append(1)
-            return [ts("running"), lambda: server.add(sid, "message.assistant", "Hi Boss."), "IDLE"]
-        if len(first) == 1 and server.sent_texts[-1][1] == "hi":
-            first.append(2)
-            return [ts("completed")]                 # the re-check: Muse is idle
-        return [ts("running"), lambda: server.add(sid, "message.assistant", "I am Muse."),
-                ts("completed")]
+        scripts.append(1)
+        if len(scripts) == 1:
+            def wait_for_second():
+                first_started.set()
+                release_first.wait(5)
+            return [ts("running"), lambda: server.add(sid, "message.assistant", "Hi Boss."),
+                    wait_for_second, ts("completed")]
+        def finish_second():
+            server.add(sid, "message.assistant", "I am Muse.")
+            second_started.set()
+            release_second.wait(5)
+        return [ts("running"), finish_second, ts("completed")]
+
     server.script = script
     bot = tgbot.Bot(tg, muse=tgbot.Muse(connector=server.connect))
     bot.edit_interval = 0
     bot.ensure_monitors = lambda restart=False: None
-    bot.handle_update(msg("hi"))
-    deadline = _t.time() + 3
-    while _t.time() < deadline and not server.sent_texts:
-        _t.sleep(0.02)
-    _t.sleep(0.3)
-    bot.handle_update(msg("Bạn là models gì"))
-    deadline = _t.time() + 10
-    while _t.time() < deadline and (bot.turns or bot.workers or bot.queues[OWNER]):
-        _t.sleep(0.05)
-    bot.pool.shutdown(wait=True)
-    assert [t for _s, t in server.sent_texts] == ["hi", "Bạn là models gì"]
-    finals = [p["text"] for p in tg.sent("editMessageText") if "⏳" not in p["text"]]
-    assert "Hi Boss." in finals and "I am Muse." in finals
-    assert not any("已排队" in (x or "") for x in tg.texts())
+    try:
+        bot.handle_update(msg("hi"))
+        assert first_started.wait(3)
+        bot.handle_update(msg("Bạn là models gì"))
+        deadline = _t.time() + 3
+        while _t.time() < deadline and not second_started.is_set():
+            _t.sleep(0.01)
+        assert second_started.is_set()
+        assert [text for _sid, text in server.sent_texts] == ["hi", "Bạn là models gì"]
+        assert len(bot.inflight_turns) == 2
+        assert not any("已排队" in (x or "") for x in tg.texts())
+    finally:
+        release_first.set()
+        release_second.set()
+        for turn_thread in list(bot.turn_threads):
+            turn_thread.join(timeout=5)
+        bot.pool.shutdown(wait=True)
+    assert not bot.inflight_turns
 
 
 def test_turn_logging_is_useful_and_short(env, caplog):
@@ -1859,8 +1984,10 @@ DUCK = "sandbox://workspace/imagine_media/media-generation-duck-0-abc.webp"
 
 
 def presentation(server, sid, path=DUCK, label="Ảnh vịt con", mime="image/webp", kind="image",
-                 byte_len=549408):
+                 byte_len=None):
     """Add a delta.presentation like the real seq 4647 one."""
+    if byte_len is None:
+        byte_len = len(b"FILE:" + path.encode())
     seq = server.next_seq()
     key = {"image": "images", "video": "videos", "audio": "audios"}.get(kind, "files")
     e = {"seq": seq, "event_name": "delta.presentation", "payload": {
@@ -1979,7 +2106,7 @@ def test_media_kinds_and_size_limits(env):
     presentation(env.s, None, path="sandbox://workspace/big.mp4", label="Big video", mime="video/mp4",
                  kind="video", byte_len=80 * 1024 * 1024)
     presentation(env.s, None, path="sandbox://workspace/clip.mp4", label="Clip", mime="video/mp4",
-                 kind="video", byte_len=1000)
+                 kind="video")
     env.bot.check_background(None)
     assert any("超过 Telegram 的大小限制" in (t or "") and "Big video" in t for t in env.tg.texts())
     assert [(d["name"], d["kind"]) for d in env.tg.docs] == [("clip.mp4", "video")]

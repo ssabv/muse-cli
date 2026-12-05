@@ -48,8 +48,10 @@ def env(home):
 
 
 def _turn(bot):
-    return tgbot.Turn(types.SimpleNamespace(clock=time.time, edit_interval=1.0),
-                      OWNER, None, "Main")
+    turn_bot = types.SimpleNamespace(clock=time.time, edit_interval=1.0,
+                                     profile=getattr(bot, "profile", None),
+                                     muse=getattr(bot, "muse", None))
+    return tgbot.Turn(turn_bot, OWNER, None, "Main")
 
 
 def _line(name, payload):
@@ -87,7 +89,7 @@ def test_failed_live_send_leaves_file_for_end_of_turn_retry(env):
     """Fix 7: a live file whose download fails is removed from
     live_order (send_media returns True even on failure), so the
     end-of-turn pass re-sends it instead of it vanishing from both."""
-    r = {"path": "sandbox://x.png", "byte_len": 10, "mime": "image/png"}
+    r = {"path": "sandbox://x.png", "byte_len": len(b"FILE:sandbox://x.png"), "mime": "image/png"}
     turn = _turn(env.bot)
     turn.user_seq = 1
     env.s.download_error = True
@@ -160,7 +162,7 @@ def test_wait_media_total_budget_bounds_all_jobs():
 def test_send_media_failure_releases_claim_for_retry(env):
     """A failed download/send must not poison the claim: the next path
     (background/finish) can send the same file, and success then dedupes."""
-    r = {"path": "/tmp/x.png", "byte_len": 10, "mime": "image/png"}
+    r = {"path": "/tmp/x.png", "byte_len": len(b"FILE:/tmp/x.png"), "mime": "image/png"}
     env.s.download_error = True
     assert env.bot.send_media(OWNER, None, 1, r) is True
     assert any("无法下载" in (t or "") for t in env.tg.texts())

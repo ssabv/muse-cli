@@ -256,6 +256,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "POLL", 0)
     monkeypatch.setattr(cli, "RESUB_PAUSE", 0, raising=False)
     monkeypatch.setattr(tgbot, "QUEUE_RECHECK", 0.3, raising=False)
+    monkeypatch.setattr(tgbot, "PREVIEW_MIN_INTERVAL", 0)
     return tmp_path
 
 
@@ -506,8 +507,8 @@ def test_message_streams_and_finishes(env):
     final = env.tg.sent("editMessageText")[-1]
     assert final["text"] == "pong" and final["parse_mode"] == "HTML"
     assert not env.bot.turns
-    # the watermark moved past the turn: the monitor will not re-forward it
-    assert env.bot.watermark(None) == env.s.seq
+    # the delivered assistant event is in the ledger: the monitor will not re-forward it
+    assert env.bot.ledger_sent(None, env.s.seq, chat_id=OWNER)
 
 
 def test_html_parse_error_falls_back_to_plain(env):
@@ -2060,6 +2061,9 @@ def test_threaded_interjection_reaches_muse_without_waiting_for_active_turn(home
         release_second.set()
         for turn_thread in list(bot.turn_threads):
             turn_thread.join(timeout=5)
+        for worker in list(bot.workers.values()):
+            if worker:
+                worker.join(timeout=5)
         bot.pool.shutdown(wait=True)
     assert not bot.inflight_turns
 
@@ -2399,7 +2403,7 @@ def test_streaming_edit_cannot_land_after_the_final_reply(env):
     entered, release = threading.Event(), threading.Event()
     calls = []
 
-    def slow_edit(chat_id, mid, text):
+    def slow_edit(chat_id, mid, text, **_kw):
         calls.append(text)
         entered.set()
         release.wait(2)

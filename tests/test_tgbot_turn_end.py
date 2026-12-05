@@ -35,6 +35,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "POLL", 0)
     monkeypatch.setattr(cli, "RESUB_PAUSE", 0, raising=False)
     monkeypatch.setattr(tgbot, "QUEUE_RECHECK", 0.3, raising=False)
+    monkeypatch.setattr(tgbot, "PREVIEW_MIN_INTERVAL", 0)
     return tmp_path
 
 
@@ -166,6 +167,9 @@ def test_send_media_failure_releases_claim_for_retry(env):
     env.s.download_error = True
     assert env.bot.send_media(OWNER, None, 1, r) is True
     assert any("无法下载" in (t or "") for t in env.tg.texts())
+    notices = sum("无法下载" in (t or "") for t in env.tg.texts())
+    assert env.bot.send_media(OWNER, None, 1, r) is True
+    assert sum("无法下载" in (t or "") for t in env.tg.texts()) == notices == 1
     assert env.bot.media_sent(OWNER, None, 1, r) is False
     env.s.download_error = False
     assert env.bot.send_media(OWNER, None, 1, r) is True
@@ -175,11 +179,11 @@ def test_send_media_failure_releases_claim_for_retry(env):
     assert len(env.tg.docs) == 1
 
 
-def test_check_background_watermark_advances_only_after_send(env):
-    """A failed background send must not advance the watermark past the
-    undelivered reply: the next check re-forwards it exactly once."""
+def test_check_background_ledger_records_only_success_and_retries(env):
+    """A failed background send is not recorded; the next check retries it."""
     env.s.add(None, "message.assistant", "late reply")
-    env.bot.set_watermark(None, 100)
+    env.bot.seed_ledger(None, 100)
+    seq = env.s.seq
     calls = {"n": 0}
     orig = env.tg.call
 
@@ -193,10 +197,59 @@ def test_check_background_watermark_advances_only_after_send(env):
     env.tg.call = flaky
     with pytest.raises(TelegramError):
         env.bot.check_background(None)
-    assert env.bot.watermark(None) == 100
+    assert not env.bot.ledger_sent(None, seq, chat_id=OWNER)
     env.bot.check_background(None)
-    assert env.bot.watermark(None) == 101
+    assert env.bot.ledger_sent(None, seq, chat_id=OWNER)
     assert sum(1 for t in env.tg.texts() if "late reply" in (t or "")) == 1
+
+
+def test_background_no_reply_scan_does_not_swallow_later_message(env):
+    env.bot.seed_ledger(None, 100)
+    history = [{"seq": 101, "event_name": "tool.call", "payload": {"display_text": "work"}}]
+    env.bot.muse.history = lambda *_args, **_kwargs: list(history)
+    env.bot.check_background(None)
+    assert not env.bot.ledger_sent(None, 101, chat_id=OWNER)
+
+    history[:] = [ev(101, "message.assistant", "appeared after scan")]
+    env.bot.check_background(None)
+    assert env.bot.ledger_sent(None, 101, chat_id=OWNER)
+    assert sum("appeared after scan" in (text or "") for text in env.tg.texts()) == 1
+
+
+def test_legacy_watermark_migrates_to_timestamped_ledger(env):
+    bot = env.bot
+    now = bot.clock()
+    bot.clock = lambda: now
+    bot.state["watermarks"] = {bot.profile: {tgbot.MAIN: 100}}
+    bot.migrate_legacy_ledger()
+    entry = bot.state["sent_ledger"][bot.profile][tgbot.MAIN]
+    assert entry["legacy_through"] == 100
+    assert entry["legacy_sent_at"] == bot.clock()
+    assert bot.ledger_sent(None, 100, chat_id=OWNER)
+    bot.prune_ledger(now=bot.clock() + 8 * 24 * 60 * 60)
+    assert bot.ledger_sent(None, 100, chat_id=OWNER)
+
+
+def test_legacy_watermark_migration_does_not_reforward_history(env):
+    bot = env.bot
+    bot.state["watermarks"] = {bot.profile: {tgbot.MAIN: 100}}
+    bot.migrate_legacy_ledger()
+    bot.muse.history = lambda *_args, **_kwargs: [
+        ev(90, "message.assistant", "old reply"),
+        ev(100, "message.assistant", "last old reply"),
+    ]
+    bot.check_background(None)
+    assert not env.tg.sent("sendMessage")
+
+
+def test_sent_ledger_prunes_entries_older_than_seven_days(env):
+    bot = env.bot
+    now = bot.clock()
+    bot.mark_ledger_sent(None, 101, chat_id=OWNER, sent_at=now - 8 * 24 * 60 * 60)
+    bot.mark_ledger_sent(None, 102, chat_id=OWNER, sent_at=now)
+    bot.prune_ledger(now=now)
+    assert not bot.ledger_sent(None, 101, chat_id=OWNER)
+    assert bot.ledger_sent(None, 102, chat_id=OWNER)
 
 
 def test_monitor_scoped_progress_and_watchdog():
@@ -245,7 +298,7 @@ def test_session_busy_until_finish_turn_delivery_completes(env):
     turn.finished = True
     seen = []
 
-    def delivering(chat_id, msg_id, text, markup=None, stem="muse-reply"):
+    def delivering(chat_id, msg_id, text, markup=None, stem="muse-reply", **_kw):
         seen.append(bot.session_busy(None))
         return None
 
@@ -257,13 +310,179 @@ def test_session_busy_until_finish_turn_delivery_completes(env):
     assert bot.session_busy(None) is False
 
 
-def test_after_turn_watermark_capped_to_delivered(env):
-    """after_turn must not skip events the turn did not deliver: the caller
-    caps the watermark at the last delivered seq."""
+def test_after_turn_ledger_marks_only_replies_actually_delivered(env):
     turn = tgbot.Turn(env.bot, OWNER, None, "Main")
+    turn.user_seq = 100
     evs = [ev(101, "message.assistant", "reply"), ev(105, "message.assistant", "later")]
-    env.bot.after_turn(turn, evs, upto=101)
-    assert env.bot.watermark(None) == 101
+    env.bot.after_turn(turn, evs, upto=101, delivered_seqs=[101])
+    assert env.bot.ledger_sent(None, 101, chat_id=OWNER)
+    assert not env.bot.ledger_sent(None, 105, chat_id=OWNER)
+
+
+def test_preview_edit_failure_retains_latest_text_for_next_tick(env, monkeypatch, caplog):
+    turn = _turn(env.bot)
+    turn.bot = env.bot
+    turn.msg_id = 700
+    turn.parts["m1"] = "latest reply"
+    turn.dirty = True
+    calls = []
+
+    def fail_once(_chat, _msg, text, **_kw):
+        calls.append(text)
+        if len(calls) == 1:
+            raise TelegramError("editMessageText", 500, "temporary failure")
+
+    monkeypatch.setattr(env.bot, "edit_plain", fail_once)
+    with caplog.at_level("WARNING", logger="muse_cli.telegram"):
+        turn.maybe_edit(force=True)
+        assert turn.dirty is True
+        assert turn.shown is None
+        assert turn.last_edit == 0
+        turn.maybe_edit(force=True)
+
+    assert calls == [turn.render(), turn.render()]
+    assert turn.dirty is False
+    assert turn.shown is not None and "latest reply" in turn.shown
+    assert any("preview edit failed" in message for message in caplog.messages)
+
+
+def test_preview_stops_after_bounded_consecutive_failures(env, monkeypatch, caplog):
+    turn = _turn(env.bot)
+    turn.bot = env.bot
+    turn.msg_id = 701
+    turn.parts["m1"] = "latest reply"
+    turn.dirty = True
+    calls = []
+
+    def fail(_chat, _msg, _text, **_kw):
+        calls.append(1)
+        raise TelegramError("editMessageText", 500, "temporary failure")
+
+    monkeypatch.setattr(env.bot, "edit_plain", fail)
+    with caplog.at_level("WARNING", logger="muse_cli.telegram"):
+        for _ in range(5):
+            turn.dirty = True
+            turn.maybe_edit(force=True)
+
+    assert len(calls) == 3
+    assert turn.preview_stopped is True
+    assert any("preview stopped" in message for message in caplog.messages)
+
+
+def test_unusable_preview_bubble_is_replaced_with_new_message(env, monkeypatch, caplog):
+    turn = _turn(env.bot)
+    turn.bot = env.bot
+    turn.msg_id = 702
+    turn.parts["m1"] = "latest reply"
+    turn.dirty = True
+
+    def gone(_chat, _msg, _text, **_kw):
+        raise TelegramError("editMessageText", 400, "Bad Request: message to edit not found")
+
+    monkeypatch.setattr(env.bot, "edit_plain", gone)
+    with caplog.at_level("WARNING", logger="muse_cli.telegram"):
+        turn.maybe_edit(force=True)
+    assert turn.msg_id is None
+    assert any("preview bubble is unavailable" in message for message in caplog.messages)
+
+    turn.maybe_edit(force=True)
+    assert turn.msg_id is not None
+    assert env.tg.sent("sendMessage")[-1]["text"].startswith("latest reply")
+
+
+def test_preview_bubble_rebuilds_after_media_and_elapsed_time_continues(env, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(env.bot, "clock", lambda: now[0])
+    turn = tgbot.Turn(env.bot, OWNER, None, "Main")
+    turn.preview_can_recreate = True
+    turn.msg_id = None
+    turn.parts["m1"] = "after the photo"
+    turn.dirty = True
+
+    turn.maybe_edit(force=True)
+    sent = env.tg.sent("sendMessage")[-1]
+    assert turn.msg_id == env.tg.next_id - 1
+    now[0] += 3
+    turn.dirty = True
+    turn.maybe_edit(force=True)
+
+    assert env.tg.sent("editMessageText")[-1]["message_id"] == turn.msg_id
+    assert "3s" in env.tg.sent("editMessageText")[-1]["text"]
+    assert "after the photo" in sent["text"]
+
+
+def test_preview_edits_keep_250ms_minimum(env, monkeypatch):
+    monkeypatch.setattr(tgbot, "PREVIEW_MIN_INTERVAL", 0.25)
+    now = [100.0]
+    monkeypatch.setattr(env.bot, "clock", lambda: now[0])
+    turn = tgbot.Turn(env.bot, OWNER, None, "Main")
+    turn.msg_id = 703
+    turn.parts["m1"] = "first"
+    turn.dirty = True
+    turn.maybe_edit(force=True)
+    assert len(env.tg.sent("editMessageText")) == 1
+
+    turn.parts["m1"] = "second"
+    turn.dirty = True
+    now[0] += 0.249
+    turn.maybe_edit()
+    assert len(env.tg.sent("editMessageText")) == 1
+    now[0] += 0.001
+    turn.maybe_edit()
+    assert len(env.tg.sent("editMessageText")) == 2
+
+
+def test_skippable_chunk_failure_does_not_abort_later_chunks(env):
+    orig = env.tg.call
+    calls = []
+
+    def fail_first(method, _http_timeout=None, _retries=None, **params):
+        if method == "sendMessage":
+            calls.append(params["text"])
+            if len(calls) == 1:
+                raise TelegramError(method, 403, "Forbidden: bot was blocked by the user")
+        return orig(method, _http_timeout, _retries, **params)
+
+    env.tg.call = fail_first
+    text = "a" * 4000 + "TAIL"
+    with pytest.raises(TelegramError):
+        env.bot.send(OWNER, text, html=False)
+    assert len(calls) > 1
+    assert any("TAIL" in part for part in calls[1:])
+
+
+def test_same_sequence_chunk_is_not_resent(env):
+    ledger = {"profile": env.bot.profile, "session_id": None, "seq": 501, "chat_id": OWNER}
+    text = "chunk one\n\n" + "x" * 4000
+    env.bot.send_md(OWNER, text, _ledger=ledger)
+    before = len(env.tg.sent("sendMessage"))
+    env.bot.send_md(OWNER, text, _ledger=ledger)
+    assert len(env.tg.sent("sendMessage")) == before
+
+
+def test_final_reply_retry_skips_successful_ledger_chunks(env):
+    text = "x" * 4000
+    ledger = {"profile": env.bot.profile, "session_id": None, "seq": 601}
+    original = env.tg.call
+    attempts = []
+
+    def fail_first_page(method, _http_timeout=None, _retries=None, **params):
+        if method == "sendMessage":
+            attempts.append(params["text"])
+            if len(attempts) == 1:
+                raise TelegramError(method, 500, "temporary failure")
+        return original(method, _http_timeout, _retries, **params)
+
+    env.tg.call = fail_first_page
+    with pytest.raises(TelegramError):
+        env.bot.deliver_reply(OWNER, 900, text, _ledger=ledger)
+    assert env.bot.ledger_sent(None, 601, chat_id=OWNER, chunk=0)
+    assert not env.bot.ledger_sent(None, 601, chat_id=OWNER, chunk=1)
+
+    env.bot.deliver_reply(OWNER, None, text, _ledger=ledger)
+    assert len(attempts) == 2
+    assert env.bot.ledger_sent(None, 601, chat_id=OWNER, chunk=1)
+    assert env.bot.ledger_sent(None, 601, chat_id=OWNER)
 
 
 def test_finish_turn_sends_each_reply_and_puts_question_note_last(env, caplog):
@@ -324,9 +543,9 @@ def test_deliver_interleaved_keeps_adjacent_replies_separate_and_media_order(env
     deliver_reply = bot.deliver_reply
     send_md = bot.send_md
 
-    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply"):
+    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply", **kwargs):
         events.append(("reply", msg_id, text, markup))
-        return deliver_reply(chat_id, msg_id, text, markup, stem)
+        return deliver_reply(chat_id, msg_id, text, markup, stem, **kwargs)
 
     def record_send(chat_id, text, markup=None, **kwargs):
         events.append(("reply", None, text, markup))
@@ -368,11 +587,11 @@ def test_finish_split_splits_group_and_orders_late_media(env, monkeypatch):
     deliver_reply = bot.deliver_reply
     send_md = bot.send_md
 
-    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply"):
+    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply", **kwargs):
         events.append(("reply", msg_id, text))
         bot.send_md = send_md   # deliver_reply(None) sends via send_md; count once
         try:
-            return deliver_reply(chat_id, msg_id, text, markup, stem)
+            return deliver_reply(chat_id, msg_id, text, markup, stem, **kwargs)
         finally:
             bot.send_md = record_send
 
@@ -412,11 +631,11 @@ def test_finish_split_carries_replies_past_missing_bubble(env, monkeypatch):
     deliver_reply = bot.deliver_reply
     send_md = bot.send_md
 
-    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply"):
+    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply", **kwargs):
         events.append((msg_id, text))
         bot.send_md = send_md   # deliver_reply(None) sends via send_md; count once
         try:
-            return deliver_reply(chat_id, msg_id, text, markup, stem)
+            return deliver_reply(chat_id, msg_id, text, markup, stem, **kwargs)
         finally:
             bot.send_md = record_send
 
@@ -481,13 +700,13 @@ def test_finish_turn_delivery_lock_is_per_chat(env, monkeypatch):
         assert not first_thread.is_alive()
 
 
-def test_finish_turn_delivery_failure_does_not_advance_watermark(env, monkeypatch):
+def test_finish_turn_delivery_failure_does_not_record_reply_in_ledger(env, monkeypatch):
     bot = env.bot
     turn = _turn(bot)
     turn.user_seq = 100
     turn.msg_id = 500
     bot.turn_history = lambda _turn: []
-    bot.set_watermark(None, 100)
+    bot.seed_ledger(None, 100)
 
     def fail_delivery(*_args, **_kwargs):
         raise TelegramError("sendMessage", 500, "boom")
@@ -498,7 +717,7 @@ def test_finish_turn_delivery_failure_does_not_advance_watermark(env, monkeypatc
             {"seq": 101, "text": "reply"},
         ]})
 
-    assert bot.watermark(None) == 100
+    assert not bot.ledger_sent(None, 101, chat_id=OWNER)
 
 
 def test_tgapi_pool_post_is_bounded(monkeypatch):

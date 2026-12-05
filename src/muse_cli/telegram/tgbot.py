@@ -39,7 +39,7 @@ from . import backend, panel
 from ..conn import Muse as _SharedMuse, SharedConn, _safe_to_repeat  # noqa: F401 (re-exported)
 from ..gateway import AuthError, GatewayError, load_cookies
 from .tgapi import (CHUNK, UPLOAD_LIMIT, TelegramAPI, TelegramError, button, doc_name, esc,
-                    file_kind, keyboard, md_to_html, needs_document, split_text)
+                    classify_error, file_kind, keyboard, md_to_html, needs_document, split_text)
 from ..wait import (FOREVER, choose_auto_decision, describe_approval, event_name,
                    in_scope, offers_forever, pending_approvals, replies_after)
 
@@ -49,6 +49,10 @@ CONFIG_NAME = "telegram.json"
 STATE_NAME = "telegram-state.json"
 INBOX = "telegram-inbox"
 EDIT_INTERVAL = 1.0          # seconds between edits of a streaming reply
+PREVIEW_MIN_INTERVAL = 0.25  # Telegram edits are never sent more frequently than this
+PREVIEW_TICK_INTERVAL = 2.0  # elapsed preview status refresh cadence
+MAX_PREVIEW_FAILURES = 3
+SENT_LEDGER_RETENTION = 7 * 24 * 60 * 60
 TURN_TIMEOUT = 6 * 3600      # how long one turn is followed before handing off
 POLL_FALLBACK = 3.0          # history poll when no live deltas arrive (side chats)
 WATCH_FLUSH = 3.0            # /watch batches events at most this often
@@ -266,6 +270,19 @@ def _strip_tags(text):
     return _h.unescape(re.sub(r"<[^>]+>", "", text))
 
 
+def _skippable_chunk_error(error):
+    category = classify_error(error)
+    if category in ("rate_limit", "retryable"):
+        return False
+    code = getattr(error, "code", None)
+    description = str(getattr(error, "description", error)).lower()
+    if code not in (400, 403):
+        return False
+    if "chat not found" in description or "message thread not found" in description:
+        return False
+    return True
+
+
 # -- timing -------------------------------------------------------------------------
 class Timing:
     """Per-turn phase marks (seconds since the Telegram update arrived), logged
@@ -307,6 +324,9 @@ class Turn:
         self.last_delta = 0.0
         self.shown = None
         self.dirty = False
+        self.preview_can_recreate = False
+        self.preview_failures = 0
+        self.preview_stopped = False
         self.cancel_requested = False
         self.stop_waiting = False
         self.finished = False
@@ -477,21 +497,59 @@ class Turn:
         return (body + "\n\n" if body else "") + f"{self.status} · {elapsed}"
 
     def maybe_edit(self, force=False):
-        if self.msg_id is None or self.finished:
+        if self.finished or self.preview_stopped:
             return
         now = self.bot.clock()
-        if not force and (not self.dirty or now - self.last_edit < self.bot.edit_interval):
+        interval = max(PREVIEW_MIN_INTERVAL, self.bot.edit_interval)
+        if not force and (not self.dirty or now - self.last_edit < interval):
             return
         with self.edit_lock:
             if self.finished:       # the final reply owns the message now
                 return
             text = self.render()
-            if text == self.shown:
+            if self.msg_id is None and not self.preview_can_recreate:
+                return
+            if self.msg_id is not None and text == self.shown:
+                self.dirty = False
+                return
+            try:
+                if self.msg_id is None:
+                    key = f"preview:{self.chat_id}"
+                    call_replaceable = getattr(self.bot.api, "call_replaceable", None)
+                    if call_replaceable:
+                        result = call_replaceable("sendMessage", replace_key=key,
+                                                  chat_id=self.chat_id, text=text)
+                    else:
+                        result = self.bot.api.call("sendMessage", chat_id=self.chat_id, text=text)
+                    self.msg_id = result["message_id"]
+                else:
+                    self.bot.edit_plain(self.chat_id, self.msg_id, text,
+                                        replaceable_key=f"preview:{self.chat_id}:{self.msg_id}")
+            except Exception as error:  # noqa: BLE001 - previews retry without losing state
+                self.dirty = True
+                description = str(getattr(error, "description", error)).lower()
+                if any(term in description for term in (
+                        "message to edit not found", "message can't be edited",
+                        "message identifier is not specified")):
+                    self.msg_id = None
+                    self.shown = None
+                    self.preview_can_recreate = True
+                    self.preview_failures = 0
+                    log.warning("preview bubble is unavailable chat=%s: %s", self.chat_id, error)
+                    return
+                self.preview_failures += 1
+                log.warning("preview edit failed chat=%s attempt=%d/%d: %s", self.chat_id,
+                            self.preview_failures, MAX_PREVIEW_FAILURES, error)
+                if self.preview_failures >= MAX_PREVIEW_FAILURES:
+                    self.preview_stopped = True
+                    self.dirty = False
+                    log.warning("preview stopped after %d consecutive failures chat=%s",
+                                self.preview_failures, self.chat_id)
                 return
             self.dirty = False
             self.last_edit = now
             self.shown = text
-            self.bot.edit_plain(self.chat_id, self.msg_id, text)
+            self.preview_failures = 0
 
     def finish(self):
         """Stop streaming edits; waits for one in flight so it cannot overwrite the reply."""
@@ -622,6 +680,8 @@ class Bot:
         self.state.setdefault("auto_allow_once", False)  # fallback toggle, default off
         self.state.setdefault("watch", False)
         self.state.setdefault("sent_media", [])
+        self.state.setdefault("media_failures", {})
+        self.state.setdefault("sent_ledger", {})
         prof = self.state.get("profile")
         if prof and prof != backend.active_profile():
             try:
@@ -629,6 +689,8 @@ class Bot:
             except ValueError:
                 pass
         self.state["profile"] = backend.active_profile()
+        self.migrate_legacy_ledger()
+        self.prune_ledger()
 
     # -- config / state -------------------------------------------------------
     @property
@@ -694,6 +756,133 @@ class Bot:
                 wm[key] = seq
                 self.save_state()
 
+    def _ledger_bucket(self, session_id, profile=None, create=False):
+        prof, sid = profile or self.profile, session_id or MAIN
+        ledger = self.state.setdefault("sent_ledger", {})
+        profiles = ledger.setdefault(prof, {}) if create else ledger.get(prof, {})
+        if not isinstance(profiles, dict):
+            if not create:
+                return None
+            profiles = ledger[prof] = {}
+        bucket = profiles.get(sid)
+        if bucket is None and create:
+            bucket = profiles[sid] = {"entries": {}}
+        if bucket is not None:
+            bucket.setdefault("entries", {})
+        return bucket
+
+    def migrate_legacy_ledger(self):
+        """Convert persisted per-profile watermarks to a one-time ledger boundary."""
+        changed = False
+        with self.lock:
+            for profile, sessions in (self.state.get("watermarks") or {}).items():
+                if not isinstance(sessions, dict):
+                    continue
+                for session_id, seq in sessions.items():
+                    try:
+                        seq = int(seq)
+                    except (TypeError, ValueError):
+                        continue
+                    bucket = self._ledger_bucket(None if session_id == MAIN else session_id,
+                                                 profile, create=True)
+                    if not bucket.get("legacy_migrated"):
+                        bucket["legacy_through"] = seq
+                        bucket["legacy_sent_at"] = self.clock()
+                        bucket["legacy_migrated"] = True
+                        changed = True
+            if changed:
+                self.save_state()
+        return changed
+
+    def seed_ledger(self, session_id, seq, profile=None):
+        """Set the legacy/history boundary used when a session is first observed."""
+        if seq is None:
+            return
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            return
+        with self.lock:
+            bucket = self._ledger_bucket(session_id, profile, create=True)
+            bucket["legacy_through"] = max(int(bucket.get("legacy_through", 0)), seq)
+            bucket["legacy_sent_at"] = self.clock()
+            bucket["legacy_migrated"] = True
+            self.save_state()
+
+    def ledger_sent(self, session_id, seq, chat_id=None, profile=None, chunk=None):
+        """Whether this sequence (or one of its text chunks) was delivered."""
+        if seq is None:
+            return False
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            return False
+        with self.lock:
+            bucket = self._ledger_bucket(session_id, profile)
+            if not bucket:
+                return False
+            if seq <= int(bucket.get("legacy_through", 0)):
+                return True
+            entry = bucket.get("entries", {}).get(str(seq))
+            if not isinstance(entry, dict):
+                return False
+            targets = entry.get("targets", {})
+            target_entries = ([targets.get(str(chat_id))] if chat_id is not None
+                              else list(targets.values()))
+            for target in target_entries:
+                if not isinstance(target, dict):
+                    continue
+                if chunk is None and target.get("complete"):
+                    return True
+                if chunk is not None and (target.get("complete") or chunk in target.get("chunks", [])):
+                    return True
+            return False
+
+    def mark_ledger_sent(self, session_id, seq, chat_id=None, profile=None, chunk=None,
+                         complete=True, sent_at=None):
+        """Persist one successful send/chunk with its actual delivery timestamp."""
+        if seq is None:
+            return
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            return
+        with self.lock:
+            bucket = self._ledger_bucket(session_id, profile, create=True)
+            entries = bucket.setdefault("entries", {})
+            timestamp = self.clock() if sent_at is None else sent_at
+            entry = entries.setdefault(str(seq), {"sent_at": timestamp, "targets": {}})
+            entry["sent_at"] = timestamp
+            target_key = str(chat_id) if chat_id is not None else "<no-chat>"
+            target = entry.setdefault("targets", {}).setdefault(
+                target_key, {"complete": False, "chunks": []})
+            if chunk is not None and chunk not in target["chunks"]:
+                target["chunks"].append(chunk)
+            if complete:
+                target["complete"] = True
+            self.save_state()
+
+    def prune_ledger(self, now=None):
+        """Discard per-sequence delivery records older than seven days."""
+        now = self.clock() if now is None else now
+        cutoff = now - SENT_LEDGER_RETENTION
+        removed = False
+        with self.lock:
+            for sessions in self.state.setdefault("sent_ledger", {}).values():
+                if not isinstance(sessions, dict):
+                    continue
+                for bucket in sessions.values():
+                    if not isinstance(bucket, dict):
+                        continue
+                    entries = bucket.setdefault("entries", {})
+                    for seq, entry in list(entries.items()):
+                        if float(entry.get("sent_at", 0)) < cutoff:
+                            del entries[seq]
+                            removed = True
+            if removed:
+                self.save_state()
+        return removed
+
     def session_busy(self, session_id):
         # finished turns stay busy while finish_turn is delivering: the
         # monitor must not forward the same reply in parallel.
@@ -753,15 +942,41 @@ class Bot:
             return client
 
     # -- telegram output ------------------------------------------------------
-    def send(self, chat_id, text, markup=None, html=True, reply_to=None, silent=False):
+    def send(self, chat_id, text, markup=None, html=True, reply_to=None, silent=False,
+             _ledger=None, _chunk_offset=0, _complete_ledger=True):
         """Send text (split when long). html=True: TEXT is HTML; "md": Markdown,
         converted; False: plain. Falls back to plain text on a parse error.
         Returns the last message id."""
         mid = None
         pieces = split_text(text) if len(text) > CHUNK else [text]
+        failures = []
         for i, piece in enumerate(pieces):
+            chunk_index = _chunk_offset + i
+            if _ledger and self.ledger_sent(_ledger["session_id"], _ledger["seq"],
+                                            chat_id=chat_id, profile=_ledger["profile"],
+                                            chunk=chunk_index):
+                continue
             last = i == len(pieces) - 1
-            mid = self._send_one(chat_id, piece, markup if last else None, html, reply_to, silent)
+            try:
+                mid = self._send_one(chat_id, piece, markup if last else None,
+                                     html, reply_to, silent)
+            except Exception as error:  # noqa: BLE001 - continue after definite, skippable rejects
+                if not _skippable_chunk_error(error):
+                    log.warning("Telegram text chunk send failed %d/%d chat=%s: %s",
+                                i + 1, len(pieces), chat_id, error)
+                    raise
+                failures.append(error)
+                log.warning("skipping rejected Telegram text chunk %d/%d chat=%s: %s",
+                            i + 1, len(pieces), chat_id, error)
+                continue
+            if _ledger:
+                self.mark_ledger_sent(_ledger["session_id"], _ledger["seq"], chat_id=chat_id,
+                                      profile=_ledger["profile"], chunk=chunk_index, complete=False)
+        if failures:
+            raise failures[0]
+        if _ledger and _complete_ledger:
+            self.mark_ledger_sent(_ledger["session_id"], _ledger["seq"], chat_id=chat_id,
+                                  profile=_ledger["profile"], complete=True)
         return mid
 
     def _send_one(self, chat_id, text, markup, html, reply_to, silent):
@@ -784,37 +999,40 @@ class Bot:
     def send_md(self, chat_id, text, markup=None, **kw):
         return self.send(chat_id, text, markup, html="md", **kw)
 
-    def edit(self, chat_id, msg_id, text, markup=None, html="md"):
+    def edit(self, chat_id, msg_id, text, markup=None, html="md", replaceable_key=None):
         """Edit a message, HTML first with plain fallback; ignores 'not modified'."""
+        def call_edit(**params):
+            call_replaceable = getattr(self.api, "call_replaceable", None)
+            if replaceable_key and call_replaceable:
+                return call_replaceable("editMessageText", replace_key=replaceable_key, **params)
+            return self.api.call("editMessageText", **params)
+
         try:
             if html:
                 body = md_to_html(text) if html == "md" else text
                 if len(body) <= 4096 or len(_strip_tags(body)) <= 4096:
                     try:
-                        self.api.call("editMessageText", chat_id=chat_id, message_id=msg_id, text=body,
-                                      parse_mode="HTML", reply_markup=markup,
-                                      disable_web_page_preview=True)
+                        call_edit(chat_id=chat_id, message_id=msg_id, text=body,
+                                  parse_mode="HTML", reply_markup=markup,
+                                  disable_web_page_preview=True)
                         return
                     except TelegramError as e:
                         if not e.parse_error:
                             raise
                 text = _strip_tags(body)
             if len(text) > 4096:
-                self.api.call("editMessageText", chat_id=chat_id, message_id=msg_id, text=text[:4096],
-                              disable_web_page_preview=True)
+                call_edit(chat_id=chat_id, message_id=msg_id, text=text[:4096],
+                          disable_web_page_preview=True)
                 self.send(chat_id, text[4096:], markup, html=False)
             else:
-                self.api.call("editMessageText", chat_id=chat_id, message_id=msg_id, text=text,
-                              reply_markup=markup, disable_web_page_preview=True)
+                call_edit(chat_id=chat_id, message_id=msg_id, text=text,
+                          reply_markup=markup, disable_web_page_preview=True)
         except TelegramError as e:
             if not e.not_modified:
                 raise
 
-    def edit_plain(self, chat_id, msg_id, text):
-        try:
-            self.edit(chat_id, msg_id, text, html=False)
-        except (TelegramError, ConnectionError) as e:
-            log.debug("stream edit failed: %s", e)
+    def edit_plain(self, chat_id, msg_id, text, replaceable_key=None):
+        self.edit(chat_id, msg_id, text, html=False, replaceable_key=replaceable_key)
 
     def send_doc(self, chat_id, name, data, caption=None, markup=None, mime=None):
         kind = file_kind(name, mime, len(data))
@@ -836,6 +1054,28 @@ class Bot:
 
     def media_sent(self, chat_id, session_id, seq, r, profile=None):
         return self.media_key(chat_id, session_id, seq, r, profile) in self.state.get("sent_media", [])
+
+    def claim_media_failure_notice(self, chat_id, session_id, seq, r, profile=None):
+        key = self.media_key(chat_id, session_id, seq, r, profile)
+        cutoff = self.clock() - SENT_LEDGER_RETENTION
+        with self.lock:
+            notices = self.state.setdefault("media_failures", {})
+            for old_key, sent_at in list(notices.items()):
+                if float(sent_at) < cutoff:
+                    del notices[old_key]
+            if key in notices:
+                return False
+            notices[key] = self.clock()
+            self.save_state()
+            return True
+
+    def clear_media_failure_notice(self, chat_id, session_id, seq, r, profile=None):
+        key = self.media_key(chat_id, session_id, seq, r, profile)
+        with self.lock:
+            notices = self.state.setdefault("media_failures", {})
+            if key in notices:
+                del notices[key]
+                self.save_state()
 
     def claim_media(self, chat_id, session_id, seq, r, profile=None):
         """True once per (chat, session, path): whoever claims it sends it."""
@@ -899,8 +1139,9 @@ class Bot:
         except Exception as e:  # noqa: BLE001
             log.warning("media download failed seq=%s %s: %s", seq, name, str(e)[:200])
             self.release_media(chat_id, session_id, seq, r, profile)
-            self.send(chat_id, f"📎 {esc(prefix)}无法下载 Muse 提供的 <b>{esc(what)}</b>"
-                               f"（{esc(type(e).__name__)}）。可用 /files 重试。")
+            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile):
+                self.send(chat_id, f"📎 {esc(prefix)}无法下载 Muse 提供的 <b>{esc(what)}</b>"
+                                   f"（{esc(type(e).__name__)}）。可用 /files 重试。")
             return True
         expected = r.get("byte_len")
         try:
@@ -909,20 +1150,23 @@ class Bot:
             length_mismatch = True
         if length_mismatch:
             self.release_media(chat_id, session_id, seq, r, profile)
-            self.send(chat_id, f"📎 {esc(prefix)}下载的 <b>{esc(what)}</b> 不完整："
-                               f"收到 {len(data)} 字节，预期 {esc(expected)} 字节。请重试或用 /files 下载。")
+            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile):
+                self.send(chat_id, f"📎 {esc(prefix)}下载的 <b>{esc(what)}</b> 不完整："
+                                   f"收到 {len(data)} 字节，预期 {esc(expected)} 字节。请重试或用 /files 下载。")
             return True
         t2 = time.monotonic()
         try:
             self.send_doc(chat_id, name, data, caption=caption, mime=r.get("mime"))
+            self.clear_media_failure_notice(chat_id, session_id, seq, r, profile)
             log.info("media sent chat=%s seq=%s kind=%s bytes=%d download=%.2f wait=%.2f upload=%.2f",
                      chat_id, seq, file_kind(name, r.get("mime"), len(data)), len(data),
                      dl, t2 - t0, time.monotonic() - t2)
         except Exception as e:  # noqa: BLE001
             log.warning("media send failed seq=%s %s: %s", seq, name, str(e)[:200])
             self.release_media(chat_id, session_id, seq, r, profile)
-            self.send(chat_id, f"📎 {esc(prefix)}无法将 <b>{esc(what)}</b> 发送到 Telegram"
-                               f"（{esc(str(e)[:150])}）。")
+            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile):
+                self.send(chat_id, f"📎 {esc(prefix)}无法将 <b>{esc(what)}</b> 发送到 Telegram"
+                                   f"（{esc(str(e)[:150])}）。")
         return True
 
     # -- media shown during a turn: sent the moment it appears ---------------------
@@ -962,7 +1206,7 @@ class Bot:
                             self.deliver_reply(chat_id, turn.msg_id, body)
                             turn.bubble_text[turn.msg_id] = body
                         except Exception as e:  # noqa: BLE001
-                            log.debug("freeze edit: %s", e)
+                            log.warning("freeze preview edit failed: %s", e)
                     else:
                         self.drop_status_bubble(chat_id, turn.msg_id, "🖼 " + (media_label(r) or media_name(r)))
                 turn.bubbles.append(turn.msg_id if body else None)
@@ -988,18 +1232,23 @@ class Bot:
             turn.timing.mark("media_sent")
         finally:
             with turn.edit_lock:
+                turn.preview_can_recreate = True
                 if turn.msg_id is None and not turn.finished:
                     try:
                         turn.msg_id = self.api.call("sendMessage", chat_id=chat_id,
                                                     text=turn.render())["message_id"]
                         turn.shown = None
                     except Exception as e:  # noqa: BLE001
-                        log.debug("new bubble: %s", e)
+                        log.warning("new preview bubble failed chat=%s: %s", chat_id, e)
 
     def send_doc_or_text(self, chat_id, name, text, caption=None, markup=None, html="md",
-                         preview_msg_id=None):
+                         preview_msg_id=None, _ledger=None):
         try:
-            return self.send_doc(chat_id, name, text.encode(), caption=caption, markup=markup)
+            result = self.send_doc(chat_id, name, text.encode(), caption=caption, markup=markup)
+            if _ledger:
+                self.mark_ledger_sent(_ledger["session_id"], _ledger["seq"], chat_id=chat_id,
+                                      profile=_ledger["profile"], complete=True)
+            return result
         except Exception as e:  # noqa: BLE001 - preserve a long reply if Telegram rejects the file
             log.warning("long reply document send failed chat=%s name=%s: %s",
                         chat_id, name, str(e)[:200])
@@ -1008,11 +1257,11 @@ class Bot:
                 self.edit(chat_id, preview_msg_id,
                           "⚠️ 附件发送失败，正在分段发送完整回复。", html=False)
             except Exception:  # noqa: BLE001
-                log.debug("reply preview update failed chat=%s", chat_id, exc_info=True)
+                log.warning("reply preview update failed chat=%s", chat_id, exc_info=True)
         try:
             if html == "md":
-                return self.send_md(chat_id, text, markup)
-            return self.send(chat_id, text, markup, html=html)
+                return self.send_md(chat_id, text, markup, _ledger=_ledger)
+            return self.send(chat_id, text, markup, html=html, _ledger=_ledger)
         except Exception:  # noqa: BLE001
             log.exception("long reply text fallback failed chat=%s", chat_id)
             try:
@@ -1234,7 +1483,7 @@ class Bot:
                                 if owner_only and uid != self.owner else
                                 None if entry else "这个按钮已过期，请重新运行命令。"))
         except Exception as e:  # noqa: BLE001
-            log.debug("answerCallbackQuery: %s", e)
+            log.warning("answerCallbackQuery failed: %s", e)
         if not entry or (owner_only and uid != self.owner):
             return
         action, args = entry
@@ -1499,17 +1748,18 @@ class Bot:
                              overall_timeout=120, on_record=on_record,
                              should_stop=lambda: turn.main_events.is_set() or turn.finished)
         except Exception as e:  # noqa: BLE001
-            log.debug("early events: %s", e)
+            log.warning("early events subscription failed: %s", e)
 
     def _tick_turn(self, turn, gw):
         """Flush throttled edits; poll history when no live deltas arrive.
         Uses the sending connection, which nothing else reads during the turn."""
         last_poll = 0.0
         while not turn.finished:
-            time.sleep(0.5)
-            now = time.monotonic()
-            if turn.user_seq and now - turn.last_delta > POLL_FALLBACK and now - last_poll > POLL_FALLBACK:
-                last_poll = now
+            time.sleep(PREVIEW_TICK_INTERVAL)
+            monotonic_now = time.monotonic()
+            if (turn.user_seq and monotonic_now - turn.last_delta > POLL_FALLBACK
+                    and monotonic_now - last_poll > POLL_FALLBACK):
+                last_poll = monotonic_now
                 try:
                     body = {"limit": 10}
                     if turn.session_id:
@@ -1517,10 +1767,9 @@ class Bot:
                     evs = gw.call_json("chat.history", body=body).get("chat_events", [])
                     turn.set_partial_from_history(sorted(evs, key=lambda e: e.get("seq") or 0))
                 except Exception as e:  # noqa: BLE001
-                    log.debug("history poll: %s", e)
+                    log.warning("history poll failed: %s", e)
             if not turn.finished:
-                if now - turn.last_edit >= 5:
-                    turn.dirty = True   # keep the elapsed timer moving
+                turn.dirty = True       # keep elapsed seconds moving, including after media
                 turn.maybe_edit()
 
     def _follow(self, turn, after_seq, require_running):
@@ -1610,7 +1859,8 @@ class Bot:
         if turn.live_order:
             self.finish_split(turn, res, evs, notes, markup)
             turn.timing.mark("final_edit")
-            self.after_turn(turn, evs, upto=upto)
+            self.after_turn(turn, evs, upto=upto,
+                            delivered_seqs=self._turn_delivered_seqs(turn, replies, evs, upto))
             return
         media = [(q, r) for q, r in media_from_events(evs, turn.user_seq or 0)
                  if not self.media_sent(chat_id, turn.session_id, q, r, turn.profile)]
@@ -1626,8 +1876,10 @@ class Bot:
                     if last and notes:
                         body = (body + "\n\n" + "\n".join(notes)).strip()
                     reply_stem = stem if i == 0 else f"{stem}-extra-{i}"
+                    ledger = {"profile": turn.profile, "session_id": turn.session_id,
+                              "seq": reply.get("seq")} if reply.get("seq") is not None else None
                     self.deliver_reply(chat_id, turn.msg_id if i == 0 else None, body,
-                                       markup if last else None, stem=reply_stem)
+                                       markup if last else None, stem=reply_stem, _ledger=ledger)
             else:
                 body = "（没有回复正文）" if outcome in ("done", "needs_input") else ""
                 full = (body + ("\n\n" if body and notes else "") + "\n".join(notes)).strip() or "（已完成）"
@@ -1635,7 +1887,8 @@ class Bot:
         else:
             self.deliver_interleaved(turn, replies, media, notes, markup, stem)
         turn.timing.mark("final_edit")
-        self.after_turn(turn, evs, upto=upto)
+        self.after_turn(turn, evs, upto=upto,
+                        delivered_seqs=self._turn_delivered_seqs(turn, replies, evs, upto))
 
     def finish_split(self, turn, res, evs, notes, markup):
         """Finish the turn around its live-file bubbles, keeping late files and
@@ -1677,10 +1930,14 @@ class Bot:
                     continue
                 reply_count += 1
                 reply_stem = stem if reply_count == 1 else f"{stem}-extra-{reply_count - 1}"
+                ledger = {"profile": turn.profile, "session_id": turn.session_id,
+                          "seq": reply.get("seq")} if reply.get("seq") is not None else None
                 if first_reply and turn.bubble_text.get(bid) != reply["text"]:
-                    self.deliver_reply(chat_id, bid, reply["text"], stem=reply_stem)
+                    self.deliver_reply(chat_id, bid, reply["text"], stem=reply_stem,
+                                       _ledger=ledger)
                 elif not first_reply:
-                    self.deliver_reply(chat_id, None, reply["text"], stem=reply_stem)
+                    self.deliver_reply(chat_id, None, reply["text"], stem=reply_stem,
+                                       _ledger=ledger)
                 first_reply = False
         final_items = carry + groups[-1]
         replies = [val for _q, kind, val in final_items if kind == "text"]
@@ -1704,14 +1961,14 @@ class Bot:
         try:
             self.api.call("deleteMessage", chat_id=chat_id, message_id=msg_id)
         except Exception as e:  # noqa: BLE001
-            log.debug("deleteMessage: %s", e)
+            log.warning("deleteMessage failed; editing status bubble instead: %s", e)
             self.edit(chat_id, msg_id, fallback, html=False)
 
     def turn_history(self, turn):
         try:
             return (getattr(turn, "muse", self.muse)).history(turn.session_id, 40)
         except Exception as e:  # noqa: BLE001
-            log.debug("turn history: %s", e)
+            log.warning("turn history failed: %s", e)
             return []
 
     def deliver_interleaved(self, turn, replies, media, notes, markup, stem, reply_offset=0):
@@ -1722,32 +1979,34 @@ class Bot:
         items = sorted([(r.get("seq") or 0, 0, "text", r["text"]) for r in replies]
                        + [(q, 1, "media", r) for q, r in media], key=lambda x: (x[0], x[1]))
         segs = []
-        for _q, _o, kind, val in items:
-            segs.append((kind, val if kind == "text" else (_q, val)))
+        for seq, _o, kind, val in items:
+            segs.append((kind, seq, val))
         tail = "\n".join(notes)
         first = [True]
 
-        def put(t, mk=None, reply_stem=stem):
+        def put(t, mk=None, reply_stem=stem, seq=None):
             bubble = first[0] and turn.msg_id is not None
             first[0] = False
+            ledger = ({"profile": turn.profile, "session_id": turn.session_id, "seq": seq}
+                      if seq is not None else None)
             if bubble:
-                self.deliver_reply(chat_id, turn.msg_id, t, mk, stem=reply_stem)
+                self.deliver_reply(chat_id, turn.msg_id, t, mk, stem=reply_stem, _ledger=ledger)
             elif needs_document(t):
                 self.send_doc_or_text(chat_id, doc_name(reply_stem, t), t,
-                                      caption="Muse 的完整回复", markup=mk)
+                                      caption="Muse 的完整回复", markup=mk, _ledger=ledger)
             else:
-                self.send_md(chat_id, t, mk)
+                self.send_md(chat_id, t, mk, _ledger=ledger)
 
         reply_count = reply_offset
-        for i, (kind, val) in enumerate(segs):
+        for i, (kind, seq, val) in enumerate(segs):
             last = i == len(segs) - 1
             if kind == "text":
                 reply_count += 1
                 reply_stem = stem if reply_count == 1 else f"{stem}-extra-{reply_count - 1}"
                 put((val + ("\n\n" + tail if last and tail else "")).strip(),
-                    markup if last else None, reply_stem)
+                    markup if last else None, reply_stem, seq)
                 continue
-            q, r = val
+            q, r = seq, val
             if first[0]:        # media first: drop the pure status bubble
                 first[0] = False
                 if turn.msg_id is not None:
@@ -1757,13 +2016,13 @@ class Bot:
             if last and (tail or markup):
                 put(tail or "⬆️", markup)
 
-    def deliver_reply(self, chat_id, msg_id, text, markup=None, stem="muse-reply"):
+    def deliver_reply(self, chat_id, msg_id, text, markup=None, stem="muse-reply", _ledger=None):
         if msg_id is None:
             if needs_document(text):
                 self.send_doc_or_text(chat_id, doc_name(stem, text), text,
-                                      caption="Muse 的完整回复", markup=markup)
+                                      caption="Muse 的完整回复", markup=markup, _ledger=_ledger)
             else:
-                self.send_md(chat_id, text, markup)
+                self.send_md(chat_id, text, markup, _ledger=_ledger)
             return
         if needs_document(text):
             preview = text[:1500].rstrip() + "\n\n…（完整回复见附件）"
@@ -1773,14 +2032,14 @@ class Bot:
                 log.warning("reply placeholder edit failed; sending full reply: %s", e)
                 try:
                     self.send_doc_or_text(chat_id, doc_name(stem, text), text,
-                                          caption="Muse 的完整回复", markup=markup)
+                                          caption="Muse 的完整回复", markup=markup, _ledger=_ledger)
                 except Exception:
                     log.exception("full reply fallback send failed chat=%s", chat_id)
                     raise
                 return
             self.send_doc_or_text(chat_id, doc_name(stem, text), text,
                                   caption="Muse 的完整回复", markup=markup,
-                                  preview_msg_id=msg_id)
+                                  preview_msg_id=msg_id, _ledger=_ledger)
             return
         pieces = split_text(text)
         try:
@@ -1788,26 +2047,40 @@ class Bot:
         except Exception as e:  # noqa: BLE001 - preserve the reply if the bubble vanished
             log.warning("reply placeholder edit failed; sending full reply: %s", e)
             try:
-                self.send_md(chat_id, text, markup)
+                self.send_md(chat_id, text, markup, _ledger=_ledger)
             except Exception:
                 log.exception("full reply fallback send failed chat=%s", chat_id)
                 raise
             return
+        if _ledger:
+            self.mark_ledger_sent(_ledger["session_id"], _ledger["seq"], chat_id=chat_id,
+                                  profile=_ledger["profile"], chunk=0,
+                                  complete=len(pieces) == 1)
         for i, piece in enumerate(pieces[1:], 1):
-            self.send_md(chat_id, piece, markup if i == len(pieces) - 1 else None)
+            self.send_md(chat_id, piece, markup if i == len(pieces) - 1 else None,
+                         _ledger=_ledger, _chunk_offset=i,
+                         _complete_ledger=i == len(pieces) - 1)
 
-    def after_turn(self, turn, evs=None, upto=None):
-        """Move the background watermark past the turn (its files went out
-        with the reply, in order; see finish_turn). UPTO caps the advance
-        at the last seq this turn delivered, so a later turn's events
-        already in the history window are not skipped. Call only after
-        delivery succeeded: finish_turn's paths raise before this on a
-        failed send, leaving the watermark for the monitor to catch up."""
+    def _turn_delivered_seqs(self, turn, replies, evs, upto):
+        delivered = {int(reply["seq"]) for reply in replies if reply.get("seq") is not None}
+        for seq, resource in media_from_events(evs, turn.user_seq or 0, upto):
+            if self.media_sent(turn.chat_id, turn.session_id, seq, resource, turn.profile):
+                delivered.add(int(seq))
+        return delivered
+
+    def after_turn(self, turn, evs=None, upto=None, delivered_seqs=None):
+        """Record only reply/media sequences whose delivery completed."""
         if evs is None:
             evs = self.turn_history(turn)
-        seqs = [e.get("seq") or 0 for e in evs
-                if upto is None or (e.get("seq") or 0) <= upto]
-        self.set_watermark(turn.session_id, max(seqs, default=None), turn.profile)
+        if delivered_seqs is None:
+            delivered_seqs = [e.get("seq") for e in evs
+                              if e.get("event_name") == "message.assistant"
+                              and e.get("seq") is not None
+                              and (upto is None or (e.get("seq") or 0) <= upto)]
+        for seq in delivered_seqs:
+            if seq is not None and (upto is None or int(seq) <= upto):
+                self.mark_ledger_sent(turn.session_id, seq, chat_id=turn.chat_id,
+                                      profile=turn.profile, complete=True)
 
     def _record_claim(self, claim, aid, decision, title, kind=None, scope=None):
         """Record a successful decide for a claim owned by this call.
@@ -2821,57 +3094,78 @@ class Bot:
             self.monitors.clear()
 
     def check_background(self, session_id, limit=15):
-        """Forward complete assistant messages that no bot turn delivered.
-        Everything after the watermark is read from history, so events missed
-        while a subscription was down are caught up (LIMIT: how far back)."""
+        """Forward complete assistant messages absent from the delivery ledger."""
         from ..wait import clean_text
+        self.prune_ledger()
+        self.prune_ledger()
         if self.session_busy(session_id):
             return
         evs = self.muse.history(session_id, limit)
         if self.session_busy(session_id):
             return
         top = max((e.get("seq") or 0 for e in evs), default=0)
-        wm = self.watermark(session_id)
-        if wm is None:              # first look at this chat: start from now
-            self.set_watermark(session_id, top)
-            return
-        mine = [e for e in evs if (e.get("seq") or 0) > wm and e.get("event_name") == "message.assistant"
-                and ev_text(e)]
-        writing = [e for e in mine if not _payload(e).get("status")]
-        valid_seqs = {r["seq"] for r in replies_after(evs, wm, upto=top) if r.get("text")}
-        new = [e for e in mine if (e.get("seq") or 0) in valid_seqs]
-        if writing:                 # still being written: pick it up once complete
-            top = min(e.get("seq") or 0 for e in writing) - 1
-            new = [e for e in new if (e.get("seq") or 0) <= top]
-        media = media_from_events(evs, wm, top)
-        if not new and not media:
-            self.set_watermark(session_id, top)
-            return
         with self.lock:
             chats = self.state["chats"].get(self.profile, {}).copy()
         targets = [int(c) for c, st in chats.items() if st.get("session_id") == session_id]
         if not targets and self.owner:
             targets = [self.owner]
+        if not targets:
+            return
+
+        bucket = self._ledger_bucket(session_id)
+        if (not bucket or (not bucket.get("legacy_migrated")
+                           and not bucket.get("entries"))):
+            self.seed_ledger(session_id, top)
+            return
+        boundary = int(bucket.get("legacy_through", 0))
+        mine = [e for e in evs if (e.get("seq") or 0) > boundary
+                and e.get("event_name") == "message.assistant" and ev_text(e)]
+        writing = [e for e in mine if not _payload(e).get("status")]
+        valid_seqs = {r["seq"] for r in replies_after(evs, boundary, upto=top) if r.get("text")}
+        new = [e for e in mine if (e.get("seq") or 0) in valid_seqs]
+        if writing:                 # still being written: pick it up once complete
+            top = min(e.get("seq") or 0 for e in writing) - 1
+            new = [e for e in new if (e.get("seq") or 0) <= top]
+        media = media_from_events(evs, boundary, top)
+        new = [e for e in new if not all(
+            self.ledger_sent(session_id, e.get("seq"), chat_id=chat_id) for chat_id in targets)]
+        media = [(seq, resource) for seq, resource in media if not all(
+            self.ledger_sent(session_id, seq, chat_id=chat_id) for chat_id in targets)]
+        if not new and not media:
+            # Do not advance past a sequence that may become visible in history later.
+            return
         title = "主聊天"
         if session_id:
             title = next((st.get("title") for st in chats.values()
                           if st.get("session_id") == session_id and st.get("title")), "分支聊天")
         items = sorted([(e.get("seq") or 0, 0, "text", e) for e in new]
                        + [(q, 1, "media", r) for q, r in media], key=lambda x: (x[0], x[1]))
+        media_by_seq = collections.defaultdict(list)
+        for seq, resource in media:
+            media_by_seq[seq].append(resource)
         for seq, _o, kind, val in items:
             for chat_id in targets:
+                if self.ledger_sent(session_id, seq, chat_id=chat_id):
+                    continue
                 here = self.chat_state(chat_id)["session_id"] == session_id
                 if kind == "media":
                     self.send_media(chat_id, session_id, seq, val,
                                     prefix="" if here else f"Muse · {title}: ")
+                    if self.media_sent(chat_id, session_id, seq, val):
+                        self.mark_ledger_sent(session_id, seq, chat_id=chat_id,
+                                              chunk=f"media:{val.get('path')}", complete=False)
                     continue
                 text = clean_text(ev_text(val))
                 markup = None if here else keyboard([[button("打开此聊天",
                                                              self.cb("open", session_id, title))]])
-                self.send_md(chat_id, f"💬 Muse · {title}:\n\n{text}", markup)
-        # Watermark only after every item went out: a failed send above
-        # raises, and the next check re-forwards from the old watermark.
-        self.set_watermark(session_id, top)
+                self.send_md(chat_id, f"💬 Muse · {title}:\n\n{text}", markup,
+                             _ledger={"profile": self.profile, "session_id": session_id,
+                                      "seq": seq})
+        for seq, resources in media_by_seq.items():
+            for chat_id in targets:
+                if all(self.media_sent(chat_id, session_id, seq, resource)
+                       for resource in resources):
+                    self.mark_ledger_sent(session_id, seq, chat_id=chat_id, complete=True)
 
     def watch_event(self, ev):
         if not self.state.get("watch"):

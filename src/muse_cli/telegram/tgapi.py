@@ -12,6 +12,8 @@ import threading
 import time
 import uuid
 
+from .throttle import SynchronousThrottler, classify_error
+
 API = "https://api.telegram.org"
 TEXT_LIMIT = 4096       # Telegram's hard limit per message
 CHUNK = 3800            # what we put in one message (room for markup)
@@ -60,6 +62,7 @@ class TelegramAPI:
         self._pool = None
         self._pool_lock = threading.Lock()
         self._pool_threads = set()
+        self.throttler = SynchronousThrottler()
 
     def __repr__(self):
         return "TelegramAPI(token=<redacted>)"
@@ -113,21 +116,24 @@ class TelegramAPI:
                                 self._redact(d.get("description") or ""), params.get("retry_after"))
         return d.get("result")
 
-    def call(self, method, _http_timeout=40, _retries=2, **params):
-        """POST one Bot API method; retries 429 (flood wait) up to _retries times."""
-        timeout, retries = _http_timeout, _retries
+    def _call_now(self, method, timeout, params):
         params = {k: v for k, v in params.items() if v is not None}
         for k, v in list(params.items()):
             if isinstance(v, (dict, list)):
                 params[k] = json.dumps(v, ensure_ascii=False)
-        for attempt in range(retries + 1):
-            try:
-                return self._post(method, timeout, data=params)
-            except TelegramError as e:
-                if e.code == 429 and e.retry_after and attempt < retries and e.retry_after <= 60:
-                    time.sleep(e.retry_after + 0.5)
-                    continue
-                raise
+        return self._post(method, timeout, data=params)
+
+    def call(self, method, _http_timeout=40, _retries=2, _replaceable=False,
+             _replaceable_key=None, **params):
+        """POST one Bot API method through the per-chat/global throttler."""
+        chat_id = params.get("chat_id")
+        return self.throttler.execute(
+            chat_id, lambda: self._call_now(method, _http_timeout, params),
+            replaceable=_replaceable, replace_key=_replaceable_key, retries=_retries)
+
+    def call_replaceable(self, method, replace_key=None, **params):
+        """Schedule an obsolete preview update that may coalesce while queued."""
+        return self.call(method, _replaceable=True, _replaceable_key=replace_key, **params)
 
     def send_file(self, chat_id, filename, data, caption=None, kind="document", **params):
         """sendDocument / sendPhoto / sendVideo / sendAudio with an in-memory file (multipart)."""
@@ -135,7 +141,10 @@ class TelegramAPI:
         fields = {"chat_id": chat_id, "caption": (caption or "")[:CAPTION_LIMIT] or None, **params}
         body, ctype = multipart({k: v for k, v in fields.items() if v is not None},
                                 kind, filename, data)
-        return self._post(method, 120, data=body, headers={"Content-Type": ctype})
+        return self.throttler.execute(
+            chat_id,
+            lambda: self._post(method, 120, data=body, headers={"Content-Type": ctype}),
+        )
 
     def download(self, file_id, limit=DOWNLOAD_LIMIT):
         """Bytes of a file the user sent (getFile, then the file URL)."""

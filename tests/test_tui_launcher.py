@@ -286,6 +286,12 @@ class RoutingTest(unittest.TestCase):
         with patch.object(tui, "launch", return_value=0):
             cli.main(["tui"])
 
+    def test_demo_skips_update_check(self):
+        with patch.object(cli, "start_update_check") as check, \
+                patch.object(tui, "launch", return_value=0):
+            cli.main(["tui", "--demo"])
+        check.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

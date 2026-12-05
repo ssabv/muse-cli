@@ -980,11 +980,39 @@ class Bot:
                     except Exception as e:  # noqa: BLE001
                         log.debug("new bubble: %s", e)
 
+    def send_doc_or_text(self, chat_id, name, text, caption=None, markup=None, html="md",
+                         preview_msg_id=None):
+        try:
+            return self.send_doc(chat_id, name, text.encode(), caption=caption, markup=markup)
+        except Exception as e:  # noqa: BLE001 - preserve a long reply if Telegram rejects the file
+            log.warning("long reply document send failed chat=%s name=%s: %s",
+                        chat_id, name, str(e)[:200])
+        if preview_msg_id is not None:
+            try:
+                self.edit(chat_id, preview_msg_id,
+                          "⚠️ 附件发送失败，正在分段发送完整回复。", html=False)
+            except Exception:  # noqa: BLE001
+                log.debug("reply preview update failed chat=%s", chat_id, exc_info=True)
+        try:
+            if html == "md":
+                return self.send_md(chat_id, text, markup)
+            return self.send(chat_id, text, markup, html=html)
+        except Exception:  # noqa: BLE001
+            log.exception("long reply text fallback failed chat=%s", chat_id)
+            try:
+                self.send(chat_id, "⚠️ 长回复附件发送失败，分段发送完整文本也失败了。请稍后重试。",
+                          html=False)
+            except Exception:  # noqa: BLE001
+                log.exception("long reply failure notice failed chat=%s", chat_id)
+            raise
+
     def reply_long(self, chat_id, text, stem="output", pre=False, markup=None):
         """Short output as a message (<pre> when pre), long output as a file."""
         if len(text) > CHUNK:
             name = stem if "." in stem else stem + ".txt"
-            self.send_doc(chat_id, name, text.encode(), caption=f"{name}（{len(text)} 个字符）", markup=markup)
+            self.send_doc_or_text(chat_id, name, text,
+                                  caption=f"{name}（{len(text)} 个字符）", markup=markup,
+                                  html=False)
         elif pre:
             self.send(chat_id, f"<pre>{esc(text)}</pre>", markup)
         else:
@@ -1114,7 +1142,8 @@ class Bot:
         fn = getattr(self, "cmd_" + name, None) if re.fullmatch(r"[a-z_]+", name) else None
         if fn is None:
             return self.send(chat_id, f"未知命令 /{esc(name)}。请从左下角菜单打开管理面板。")
-        if name in ("raw", "update", "login", "cancel", "profile") and uid != self.owner:
+        if name in ("raw", "update", "login", "cancel", "profile", "autoapprove", "approvals") \
+                and uid != self.owner:
             return self.send(chat_id, "只有机器人所有者可以使用这个命令。")
         try:
             fn(chat_id, arg, msg=msg, uid=uid, reply=reply)
@@ -1131,12 +1160,15 @@ class Bot:
         entry = self.callbacks.get(data[2:]) if data.startswith("c:") else None
         if data.startswith("p:") and data[2:] in panel.PAGES:
             entry = ("panel", (data[2:],))
+        owner_only = entry and entry[0] in ("decide", "approve_all", "panel_approval")
         try:
             self.api.call("answerCallbackQuery", callback_query_id=cq["id"],
-                          text=None if entry else "这个按钮已过期，请重新运行命令。")
+                          text=("只有机器人所有者可以处理审批。"
+                                if owner_only and uid != self.owner else
+                                None if entry else "这个按钮已过期，请重新运行命令。"))
         except Exception as e:  # noqa: BLE001
             log.debug("answerCallbackQuery: %s", e)
-        if not entry:
+        if not entry or (owner_only and uid != self.owner):
             return
         action, args = entry
         if action == "profile" and uid != self.owner:
@@ -1433,8 +1465,7 @@ class Bot:
         _code, res = backend.run_wait(
             cfg, turn.session_id, after_seq, TURN_TIMEOUT, require_running=require_running,
             on_event=on_event, auto_approve=turn.auto_approve, connector=turn.muse.connect,
-            approver=lambda items: self.approve_forever(
-                items, muse=turn.muse, auto_approve=turn.auto_approve),
+            approver=lambda items: self.approve_forever(items, muse=turn.muse),
             auto_allow_once=self.auto_allow_once,
             should_stop=turn.should_stop,
             recheck=turn.take_recheck, recheck_after=WATCHDOG, log=log)
@@ -1475,16 +1506,22 @@ class Bot:
             rows = []
             for a in res.get("approvals") or []:
                 notes.append(f"🔐 待审批：{a.get('title')}　{a.get('question') or ''}")
-                args = (turn.session_id, turn.title, turn.user_seq, turn.profile, turn.cfg)
-                rows.append(self.approval_row(a, args))
+                if chat_id == self.owner:
+                    args = (turn.session_id, turn.title, turn.user_seq, turn.profile, turn.cfg)
+                    rows.append(self.approval_row(a, args))
                 self.notified.add(a["approval_id"])
-            markup = keyboard(rows)
+            if rows:
+                markup = keyboard(rows)
+            elif res.get("approvals"):
+                notes.append("⚠️ 请机器人所有者处理待审批请求。")
         elif outcome == "failed":
             notes.append("⏹ 已停止。" if turn.cancel_requested
                          else f"⚠️ Muse 的本轮任务已结束：{status_label(res.get('status'))}")
         elif outcome == "timeout":
             if turn.cancel_requested:
                 notes.append("⏹ 已请求停止，Muse 尚未确认。请用 /status 查看状态。")
+            elif res.get("note"):
+                notes.append(f"⚠️ 等待 Muse 时出现问题：{str(res['note'])[:500]}")
             else:
                 notes.append(f"⌛ 任务已运行 {fmt_secs(TURN_TIMEOUT)}，"
                              "收到 Muse 的回复后会转发到这里。")
@@ -1604,7 +1641,8 @@ class Bot:
             if bubble:
                 self.deliver_reply(chat_id, turn.msg_id, t, mk, stem=stem)
             elif needs_document(t):
-                self.send_doc(chat_id, doc_name(stem, t), t.encode(), caption="Muse 的完整回复", markup=mk)
+                self.send_doc_or_text(chat_id, doc_name(stem, t), t,
+                                      caption="Muse 的完整回复", markup=mk)
             else:
                 self.send_md(chat_id, t, mk)
 
@@ -1626,7 +1664,8 @@ class Bot:
     def deliver_reply(self, chat_id, msg_id, text, markup=None, stem="muse-reply"):
         if msg_id is None:
             if needs_document(text):
-                self.send_doc(chat_id, doc_name(stem, text), text.encode(), caption="Muse 的完整回复", markup=markup)
+                self.send_doc_or_text(chat_id, doc_name(stem, text), text,
+                                      caption="Muse 的完整回复", markup=markup)
             else:
                 self.send_md(chat_id, text, markup)
             return
@@ -1637,14 +1676,15 @@ class Bot:
             except Exception as e:  # noqa: BLE001 - a placeholder can be deleted by Telegram
                 log.warning("reply placeholder edit failed; sending full reply: %s", e)
                 try:
-                    self.send_doc(chat_id, doc_name(stem, text), text.encode(),
-                                  caption="Muse 的完整回复", markup=markup)
+                    self.send_doc_or_text(chat_id, doc_name(stem, text), text,
+                                          caption="Muse 的完整回复", markup=markup)
                 except Exception:
                     log.exception("full reply fallback send failed chat=%s", chat_id)
                     raise
                 return
-            self.send_doc(chat_id, doc_name(stem, text), text.encode(),
-                          caption="Muse 的完整回复", markup=markup)
+            self.send_doc_or_text(chat_id, doc_name(stem, text), text,
+                                  caption="Muse 的完整回复", markup=markup,
+                                  preview_msg_id=msg_id)
             return
         pieces = split_text(text)
         try:
@@ -1755,7 +1795,7 @@ class Bot:
                 return False, takeover
 
     # -- approvals ----------------------------------------------------------------
-    def approve_forever(self, items, muse=None, auto_approve=None):
+    def approve_forever(self, items, muse=None):
         """Approver for run_wait and the monitor: decide each approval once
         with the shared helper's decision (allow_always when offered, else
         allow_once when the fallback toggle is on). Ids are claimed so two
@@ -1771,7 +1811,6 @@ class Bot:
         no-forever warning fires at most once per id and never blocks a
         later decision."""
         muse = muse or self.muse
-        auto_approve = self.auto_approve if auto_approve is None else auto_approve
         done, todo = [], []
         waited = []
         with self.lock:
@@ -1801,7 +1840,7 @@ class Bot:
                 for a, claim in todo:
                     aid = a["approval_id"]
                     try:
-                        decision = choose_auto_decision(a, auto_approve, self.auto_allow_once)
+                        decision = choose_auto_decision(a, self.auto_approve, self.auto_allow_once)
                         if decision is None:
                             with self.lock:
                                 warned = aid in self.warned_no_forever

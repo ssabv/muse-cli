@@ -71,8 +71,20 @@ if [ -f "$LEGACY_BIN" ] && grep -q "cli.py" "$LEGACY_BIN" 2>/dev/null; then
 fi
 
 mkdir -p "$SKILL_DIR/muse-cli"
-curl -fsSL "$RAW_URL/skills/muse-cli/SKILL.md" -o "$SKILL_DIR/muse-cli/SKILL.md" \
-  || fail "skill download failed"
+SKILL_TARGET="$SKILL_DIR/muse-cli/SKILL.md"
+SKILL_TMP="$(mktemp "$SKILL_DIR/muse-cli/.SKILL.md.XXXXXX")" || fail "could not create temporary skill file"
+if ! curl -fsSL "$RAW_URL/skills/muse-cli/SKILL.md" -o "$SKILL_TMP"; then
+  rm -f "$SKILL_TMP"
+  fail "skill download failed"
+fi
+if [ ! -s "$SKILL_TMP" ]; then
+  rm -f "$SKILL_TMP"
+  fail "skill download was empty"
+fi
+mv -f "$SKILL_TMP" "$SKILL_TARGET" || {
+  rm -f "$SKILL_TMP"
+  fail "could not replace installed skill"
+}
 echo "skill installed at $SKILL_DIR/muse-cli"
 if [ -z "${MUSE_CLI_SKILLS:-}" ] && [ -d "$GROKBOT_WORKFLOWS" ]; then
   echo "Grok Bot box: skills are registered by an assistant, not by copying files."

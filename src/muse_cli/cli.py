@@ -3590,7 +3590,9 @@ def main(argv=None):
             args.cmd, args.fn = "chat", _chat
     # A piped command prints JSON. The notice stays off unless both streams
     # are a terminal, and `update` is already doing the upgrade.
-    notice = None if args.cmd == "update" else start_update_check()
+    demo = args.cmd == "tui" and (getattr(args, "demo", False)
+                                   or os.environ.get("MUSE_CLI_DEMO") == "1")
+    notice = None if args.cmd == "update" or demo else start_update_check()
     if args.cmd == "tui":
         args.update_check = notice
     try:

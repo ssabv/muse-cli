@@ -179,11 +179,10 @@ def show(bot, chat_id, mid, page, uid):
             return action(bot, f"{label} · {'开' if on else '关'}", name,
                           prefix + ("off" if on else "on"), page)
 
-        rows = [
-            [switch("👀 进度转发", "watch", bot.state.get("watch")),
-             switch("🔐 自动审批", "autoapprove", bot.auto_approve)],
-            [switch("仅这一次备用审批", "autoapprove", bot.auto_allow_once, "once ")],
-        ]
+        rows = [[switch("👀 进度转发", "watch", bot.state.get("watch"))]]
+        if uid == bot.owner:
+            rows[0].append(switch("🔐 自动审批", "autoapprove", bot.auto_approve))
+            rows.append([switch("仅这一次备用审批", "autoapprove", bot.auto_allow_once, "once ")])
         if uid == bot.owner and chat_id == uid:
             rows.append([action(bot, "👤 切换配置", "profile", back=page),
                          action(bot, "🔑 更新登录", "login", back=page)])
@@ -199,11 +198,13 @@ def show(bot, chat_id, mid, page, uid):
             f"⏱ 本聊天任务：{esc(turn.status) if turn else '空闲'}\n"
             f"🔐 自动审批：{'已开启' if bot.auto_approve else '已关闭'}\n\n"
             "直接发消息与 Muse 聊天。")
-    rows = [
-        [link("💬 聊天管理", "chats"), action(bot, "🔐 待审批", "approvals")],
+    rows = [[link("💬 聊天管理", "chats")]]
+    if uid == bot.owner:
+        rows[0].append(action(bot, "🔐 待审批", "approvals"))
+    rows.extend([
         [action(bot, "📁 最近文件", "files"), action(bot, "📡 运行状态", "status")],
         [link("🧰 Muse 工具", "tools"), link("⚙️ 设置", "settings")],
-    ]
+    ])
     if turn:
         rows.append([button("⏹ 停止当前任务", bot.cb("panel_stop", turn.started))])
     rows.append([link("收起面板", "close")])

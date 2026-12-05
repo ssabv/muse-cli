@@ -426,6 +426,47 @@ def test_owner_only_commands(env):
     assert "Muse" in env.tg.sent()[-1]["text"]
 
 
+def test_autoapprove_and_approval_actions_are_owner_only(env):
+    other = 2002
+    env.bot.conf["allowed_user_ids"] = [OWNER, other]
+    env.bot.handle_update(msg("/autoapprove off", user=other))
+    assert env.bot.auto_approve is True
+    assert "只有机器人所有者" in env.tg.sent()[-1]["text"]
+
+    env.bot.handle_update(msg("/menu", user=other))
+    press(env, "⚙️ 设置", user=other)
+    assert not any("🔐 自动审批" in label for label in env.tg.buttons())
+
+    env.bot.handle_update(msg("/approvals", user=other))
+    assert "只有机器人所有者" in env.tg.sent()[-1]["text"]
+    env.s.approvals = [APPROVAL, dict(APPROVAL, approval_id="a2")]
+    env.bot.handle_update(msg("/approvals"))
+    callbacks = {action: "c:" + token for token, (action, _args) in env.bot.callbacks.items()
+                 if action in ("decide", "approve_all")}
+    callbacks["panel_approval"] = env.bot.cb("panel_approval", tgbot.describe_approval(APPROVAL))
+    for data in callbacks.values():
+        env.bot.handle_update({"update_id": next(_uid), "callback_query": {
+            "id": "cq", "from": {"id": other}, "data": data,
+            "message": {"message_id": 1, "chat": {"id": other, "type": "private"}}}})
+    assert env.s.decided == []
+
+
+def test_running_turn_uses_current_autoapprove_setting(env, monkeypatch):
+    handled = []
+
+    def run_wait(*_args, **kwargs):
+        env.bot.cmd_autoapprove(OWNER, "off")
+        handled.extend(kwargs["approver"]([tgbot.describe_approval(APPROVAL)]))
+        return 4, {"outcome": "needs_approval", "status": "running", "replies": [],
+                   "approvals": [tgbot.describe_approval(APPROVAL)]}
+
+    monkeypatch.setattr(tgbot.backend, "run_wait", run_wait)
+    env.bot.handle_update(msg("start a task"))
+    assert env.bot.auto_approve is False
+    assert handled == []
+    assert env.s.decided == []
+
+
 def test_token_never_in_errors():
     class Boom:
         def post(self, url, **kw):
@@ -481,6 +522,56 @@ def test_huge_reply_becomes_document(env):
     assert env.tg.docs and env.tg.docs[-1]["name"].endswith(".md")
     assert b"print(1)" in env.tg.docs[-1]["data"]
     assert "完整回复见附件" in env.tg.sent("editMessageText")[-1]["text"]
+
+
+def test_long_reply_document_failure_falls_back_to_chunks(env, monkeypatch):
+    text = "x" * 16000
+
+    def fail_doc(*_args, **_kwargs):
+        raise TelegramError("sendDocument", 400, "rejected")
+
+    monkeypatch.setattr(env.bot, "send_doc", fail_doc)
+    env.bot.deliver_reply(OWNER, 123, text)
+    assert "分段发送完整回复" in env.tg.sent("editMessageText")[-1]["text"]
+    sends = env.tg.sent("sendMessage")
+    assert "".join(p["text"] for p in sends) == text
+    assert all(len(p["text"]) <= 4096 for p in sends)
+
+
+def test_long_reply_shows_notice_when_document_and_text_fallback_fail(env, monkeypatch):
+    def fail_doc(*_args, **_kwargs):
+        raise TelegramError("sendDocument", 400, "rejected")
+
+    def fail_text(*_args, **_kwargs):
+        raise ConnectionError("unavailable")
+
+    monkeypatch.setattr(env.bot, "send_doc", fail_doc)
+    monkeypatch.setattr(env.bot, "send_md", fail_text)
+    with pytest.raises(ConnectionError):
+        env.bot.deliver_reply(OWNER, 123, "x" * 16000)
+    assert any("附件发送失败" in text for text in env.tg.texts() if text)
+
+
+def test_reply_long_document_failure_falls_back_to_full_text(env, monkeypatch):
+    text = "x" * 10000
+
+    def fail_doc(*_args, **_kwargs):
+        raise TelegramError("sendDocument", 400, "rejected")
+
+    monkeypatch.setattr(env.bot, "send_doc", fail_doc)
+    env.bot.reply_long(OWNER, text)
+    sends = env.tg.sent("sendMessage")
+    assert "".join(p["text"] for p in sends) == text
+
+
+def test_waiter_failure_note_is_not_reported_as_real_timeout(env, monkeypatch):
+    monkeypatch.setattr(tgbot.backend, "run_wait", lambda *_a, **_k: (
+        124, {"outcome": "timeout", "status": None, "replies": [],
+             "note": "wait failed internally; try again"}))
+    env.bot.handle_update(msg("wait for this"))
+    final = env.tg.sent("editMessageText")[-1]["text"]
+    assert "wait failed internally" in final
+    assert "任务已运行" not in final
 
 
 def test_split_text_limits_and_fences():

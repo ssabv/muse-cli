@@ -29,6 +29,11 @@ chat / feed / goals / ideas / sessions / ...
 - **Gateway host:** the shared `hatch.metaaivm.com`, not the per-VM hostname.
   Plain TLS to the per-VM host is reset at the edge; a Chrome fingerprint
   (curl_cffi `impersonate="chrome"`) is required.
+- **WebSocket upgrade:** the shared gateway returns HTTP 502 when a personal
+  VM is asleep or restarting, even when both auth endpoints accept the login.
+  Retry 502, 503 and 504 before starting Noise (sending `/api/hatch/vm/wake`
+  once on the first failure), without discarding the cached login or replaying
+  an application request.
 - **Handshake:** standard Noise XX. This account negotiates standard mode
   (empty msg3). An attested/RV mode with SNP attestation and HMAC proofs
   exists in the client for other configurations.
@@ -47,7 +52,7 @@ chat / feed / goals / ideas / sessions / ...
   frames until `end_body`.
 - **Subscriptions** (`chat.subscribe`, `chat.stream`, ...): same envelope, the
   server streams `application/x-ndjson` records in body chunks.
-- **Method table:** `routes.json` (402 methods extracted from the web bundle
+- **Method table:** `routes.json` (457 methods extracted from the web bundle
   by `scripts/extract_routes.py`).
 
 ## Server quirks learned from live errors
@@ -132,8 +137,9 @@ chat / feed / goals / ideas / sessions / ...
   app and rewrites `routes.json`, `desc0.bin` and `desc1.bin`. Logged out,
   every muse.ai page redirects to the marketing page (`?aymh_complete=1`),
   whose ~50 chunks do not include the app. The script therefore loads `/`
-  with the saved cookies, then follows `static/chunks/*.js` references
-  (about 1300 chunks, all public). The route table is one array of
+  with the saved cookies, then follows `static/chunks/*.js` and (since
+  December 2026) `static/immutable/chunks/*.js` references (about 1500
+  chunks, all public). The route table is one array of
   `{method,httpMethod,path,...}` literals; the descriptors are base64
   `FileDescriptorProto` blobs (`noise_transport.proto`,
   `noise_envelope.proto`). Route literals may carry `requestBody: "empty"`,
@@ -145,29 +151,71 @@ chat / feed / goals / ideas / sessions / ...
   `requestBody: "empty"` routes, which send no body and no content-type.
   `Gateway` matches this. List filters are repeated query keys:
   `voice.catalog?source=library&gender=F&gender=M` works.
-- `Gateway.request()` with `timeout=None` uses the route's `requestTimeoutMs`
-  (30 s when absent); `raw` and `export-data` default to that.
-- `tasks.list` returns `{schedules: [{id, title, mode, enabled,
+- `Gateway.request()` and `Gateway.call_json()` default to `timeout=None`,
+  which uses the route's `requestTimeoutMs` (30 s when absent).
+- `tasks.list` returns `{schedules: [{id, title, mode, enabled, pausable,
   schedule_key, next_run_at_utc (s), cadence, ...}], invalid}`;
   `tasks.runs` takes `{limit, job_id?}` and returns `{runs: [{run_id,
   job_id, status, trigger_reason, scheduled_for_utc, result_summary,
   error_text}]}`. `tasks.run` is POST `/tasks/{job_id}/run` with body
   `{job_id}`, and the web client treats it as an inference call like
-  `chat.stream`.
+  `chat.stream`. `tasks.pause` (`POST /api/tasks/{job_id}/pause`) and
+  `tasks.resume` (`POST /api/tasks/{job_id}/resume`) both have
+  `requestBody: "empty"` and return `{job_id, enabled, changed}`.
+- `chat.search` takes query params `{query, limit?, session_id?}` and returns
+  `{hits: [{chat_event, session, snippet}], has_more}`.
+- `chat.delete_turn` and `chat.delete_message` both take
+  `{message_id, session_id?}`. `chat.delete_turn` returns
+  `{ok, deleted_message_ids, transcript_revision, context_rebuild}`. On VMs
+  where single-message deletion is disabled, `chat.delete_message` returns
+  403 `chat.delete_message is disabled`.
+- `activity.list` returns `{days: [{date, count, activities: [...]}]}` with
+  Unicode isolates in titles. `activity.goal_actions` takes `goal_id` in the
+  path and optional `limit` query, returning `{actions, goal_action_count}`
+  or 404 `activity goal not found` when a goal has no recorded activity.
+- `connectors.list` returns `{connectors: [{id, name, state, needs_reauth,
+  supports_multiple_accounts, is_custom, management_kind, ...}]}`.
+  `connectors.accounts` returns 404 on single-account connectors.
+  `connectors.webhooks` takes optional `account_id` query and returns
+  `{connector_id, webhook_contract_version, sources}`.
+  `connectors.reconnect` returns 409 `account_reconnect_required` on
+  multi-account connectors (use `connectors.accounts_reconnect` with
+  `account_id` instead), and 409 `reauth_not_required` when an account is
+  already healthy.
+- `spaces.list` (`GET /spaces/v2`) returns `{spaces: [{slug, space_id, name,
+  runtime, construction_status, is_shared, is_current_build_published, ...}]}`.
+  `spaces.rename` takes `{slug, name}`. `spaces.side_chat.get` takes UUID
+  `space_id` in the path; `spaces.side_chat.set` (`PUT`) takes **only**
+  `{side_chat_id}` in the JSON body (including `space_id` in the body fails
+  with 400 `unknown field space_id`). `spaces.export_html` streams standalone
+  HTML bytes.
+- Space templates: `spaces.share.template.publish` (`POST
+  /api/spaces/share/{slug}/template`) returns `{status: "refused", reason:
+  "gate_closed"}` when template publishing is not enabled on the account.
+  `spaces.share.template.withdraw` (`DELETE`) unpublishes a template.
+  `spaces.share.template.tables` (`POST`, `requestTimeoutMs: 110000`) may
+  return 404 `route not found` on VMs that have not rolled out the tables
+  endpoint yet. `spaces.templates.card` takes `{link}` and returns `{status:
+  "refused", reason: "not_a_template_link"}` for non-template URLs.
+- `node.list` (`POST /api/nodes/list`, body `{}`) lists paired devices;
+  `node.rename` takes `{node_id, name}`.
 - `voice.catalog`: `{source: "library", query?, gender?: [F|M|N], accent?:
   [..], tone?: [..], limit, offset}`; `voice.catalog_filters` lists the
   values with counts. `voice.speak` (`{voice_id, text, format: "mp3",
   stream: true}`, binary `audio/mpeg`) returned 404 `preview_audio_disabled`
   on the test account.
-- Muse Mail (`email.*`) answers 403 `{"code": "email_not_enabled"}` when the
-  account has no mailbox. Thread list: `{data: [{id, subject,
+- Muse Mail (`email.*`) can answer 403 `email_not_enabled` or 404
+  `email_upstream_rejected` when the account has no mailbox. For the latter,
+  the error's message contains JSON with `type: "emailMailboxNotFound"` and
+  a human-readable `detail`. Thread list: `{data: [{id, subject,
   message_count, participants, last_message}], paging: {cursors: {after}}}`,
   next page with `{cursor}`. Messages carry `header_from`,
   `header_from_name`, `header_to`, `text_body`/`html_body`/`extracted_text`,
   `sender_authentication.verdict`, `attachments[{index, filename, mime_type,
   size}]`. `email.attachment.get` returns JSON with `content_base64` and
   `metadata.mime_type`, not raw bytes.
-- Trusted Network (`peers.*`, `grants.list`, `peerSpaces.*`): `peers.status`
+- Trusted Network (`peers.*`, `peerSpaces.*`; `grants.list` left the web
+  bundle in December 2026): `peers.status`
   always answers, with `availability` (`"disabled"` when off), `features`,
   `limits` and the agent's `muse_id`. While it is off, the list calls return
   503 `peer_operation_unavailable` (`peers.connections.list`:

@@ -78,17 +78,23 @@ def test_connect_reuses_cached_tokens_and_falls_back(tmp_path, monkeypatch):
             self.access_token = access_token or "acc-1"
             self.hatch_token = hatch_token or f"hatch-{len(made)}"
     monkeypatch.setattr(cli, "Gateway", FakeGW)
+    monkeypatch.setattr(cli, "fetch_session_info", lambda _cookies: {"vm_id": "vm-1"})
+    monkeypatch.setattr(cli, "fetch_access_token", lambda _cookies: "acc-1")
+    hatch_tokens = iter(("hatch-1", "hatch-2"))
+    monkeypatch.setattr(cli, "fetch_hatch_token", lambda *_args: next(hatch_tokens))
+    monkeypatch.setattr(cli, "CONFIG_DIR", str(tmp_path))
     monkeypatch.setattr(cli, "_TOKENS", {})
     ck = tmp_path / "cookies.txt"
     ck.write_text("hatch_sess=abc\n")
     cfg = {"cookies_file": str(ck)}
     cli.connect(cfg)
     cli.connect(cfg)
-    assert made == [(None, None, None), ("vm-1", "acc-1", "hatch-1")]   # 2nd: no token fetches
+    assert made == [("vm-1", "acc-1", "hatch-1"), ("vm-1", "acc-1", "hatch-1")]  # cached tokens
     next(iter(cli._TOKENS.values()))["hatch_token"] = "stale"
     made.clear()
     gw = cli.connect(cfg)                                                # stale: fresh fetch
-    assert made == [("vm-1", "acc-1", "stale"), (None, None, None)] and gw.hatch_token == "hatch-2"
+    assert made == [("vm-1", "acc-1", "stale"), ("vm-1", "acc-1", "hatch-2")]
+    assert gw.hatch_token == "hatch-2"
 
 
 # -- one multiplexed connection: frames go to their own stream ---------------------------------

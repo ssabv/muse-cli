@@ -14,6 +14,20 @@ export function truncate(s: string, n: number): string {
   return out + "…"
 }
 
+export function truncateTitle(s: string, n: number, keepEnd = false): string {
+  if (width(s) <= n) return s
+  const words = s.split(/\s+/)
+  if (keepEnd && words.length > 1) {
+    let tail = words.pop()!
+    while (words.length > 1 && width(`${words.at(-1)} ${tail}`) <= n / 2) tail = `${words.pop()} ${tail}`
+    if (width(tail) < n / 2 + 1) return `${truncateTitle(words.join(" "), n - width(tail) - 2).replace(/…$/, "")}… ${tail}`
+  }
+  const clipped = truncate(s, n)
+  const prefix = clipped.slice(0, -1)
+  if (/\s/.test(s[prefix.length] ?? "")) return `${prefix.trimEnd()}…`
+  return prefix.replace(/\s+\S*$/, "").trimEnd() + "…"
+}
+
 export function padEnd(s: string, n: number): string {
   const w = width(s)
   return w >= n ? s : s + " ".repeat(n - w)
@@ -167,4 +181,13 @@ export function fuzzyScore(query: string, target: string): number {
     ti = found + 1
   }
   return score - t.length * 0.05
+}
+
+// Running tasks first, soonest next; then paused ones in server order.
+export function sortTasks<T extends { enabled?: boolean; next_run?: string | null }>(tasks: T[]): T[] {
+  const next = (t: T) => (t.enabled === false ? Infinity : parseDate(t.next_run) ?? Number.MAX_SAFE_INTEGER)
+  return tasks
+    .map((t, i) => ({ t, i }))
+    .sort((a, b) => next(a.t) - next(b.t) || a.i - b.i)
+    .map((x) => x.t)
 }

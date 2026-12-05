@@ -24,6 +24,23 @@ python -m muse_cli.bridge  (muse_cli/bridge.py)  ── owns the Gateway
   points `sys.stdout` and fd 1 at stderr, so a stray `print()` from a CLI
   helper can never corrupt the protocol. The app writes the bridge's stderr
   to `~/.config/muse-cli/tui.log`.
+- OpenTUI parses the transcript's Markdown natively. The app adds a language
+  label and frame to fenced blocks through `renderBlock`; it leaves the
+  Markdown source unchanged while a reply streams.
+
+From 60 columns, `Tab` opens a full-width chat picker when the list isn't
+docked. Only Chat docks the list automatically, at 144 columns or wider. Use
+`Esc` or `Tab` to return to the view, or `Ctrl+B` to pin the list.
+The dock groups chat names and unread counts by pin and recency. Click
+**Switch chat** above the transcript, **Browse all** in the dock, or run
+**Browse all chats** from the command palette for exact recency and longer
+names without resizing the transcript.
+
+In Tasks, select a schedule to see its latest runs, press `p` to pause or
+resume a pausable schedule, or open a single run to see its full explanation.
+The list uses short summaries for common diagnostics.
+Consecutive runs with the same outcome and explanation share one note while
+keeping each timestamp, grouped by day when all outcomes match.
 
 ### Launcher
 
@@ -66,9 +83,9 @@ Bridge to app (response, exactly one per request id):
 Error `kind`: `auth` (no or expired login), `not_found` (deleted chat),
 `gateway`, `timeout`, `bad_request` (unknown method or bad params),
 `internal`. A gateway error whose body carries the server's reason uses its
-`message`, and adds its `code` (for example `email_not_enabled`). The app
-shows a code ending in `_not_enabled` as a feature the account lacks rather
-than a failure to retry.
+message and code (for example `email_not_enabled` or `emailMailboxNotFound`).
+The app treats those Mail codes as an unavailable inbox rather than a failure
+to retry.
 
 Bridge to app (event, no id):
 
@@ -161,6 +178,8 @@ backoff.
 | `idea_exec` | `{"id"}` | server result (runs in the active chat) |
 | `tasks` | `{}` | `{"tasks": [...same rows as cmd_tasks]}` |
 | `task_runs` | `{"job": str?, "limit": 10}` | `{"runs": [...same rows as cmd_task_runs]}` |
+| `task_pause` | `{"id": str}` | server result (`tasks.pause`) |
+| `task_resume` | `{"id": str}` | server result (`tasks.resume`) |
 | `email` | `{}` | `{"mailbox", "threads": [...same rows as cmd_email]}` |
 | `email_thread` | `{"id"}` | `{"messages": [...same rows as _email_message]}` |
 | `files` | `{"limit": 200}` | `{"files": [{"seq", "message_id", "path", "kind", "mime", "label", "byte_len"}]}` for the active chat, newest first, uploads and presented files included |

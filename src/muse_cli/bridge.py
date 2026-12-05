@@ -28,8 +28,8 @@ DOWNLOADS = os.path.join("~", "Downloads", "muse")
 
 METHODS = ("connect", "login", "sessions", "open", "history", "send", "new_chat",
            "session_op", "status", "feed", "feed_react", "goals", "goal", "ideas", "idea",
-           "idea_exec", "tasks", "task_runs", "email", "email_thread", "files", "download",
-           "ping", "shutdown")
+           "idea_exec", "tasks", "task_runs", "task_pause", "task_resume", "email", "email_thread",
+           "files", "download", "ping", "shutdown")
 SESSION_OPS = ("rename", "pin", "unpin", "archive", "unarchive", "delete")
 REACTIONS = ("like", "love", "dislike")
 FILE_KEYS = ("seq", "message_id", "path", "kind", "mime", "label", "byte_len")
@@ -186,6 +186,14 @@ def server_reason(e):
         return None, None
     code = err.get("code") if isinstance(err.get("code"), str) else None
     message = err.get("message") if isinstance(err.get("message"), str) else None
+    if e.status == 404 and code == "email_upstream_rejected" and message:
+        try:
+            problem = json.loads(message)
+        except ValueError:
+            return code, message
+        if isinstance(problem, dict) and problem.get("type") == "emailMailboxNotFound":
+            detail = problem.get("detail")
+            return "emailMailboxNotFound", detail if isinstance(detail, str) else None
     return code, message
 
 
@@ -749,6 +757,12 @@ class Backend:
             body["job_id"] = job
         d = self.gw().call_json("tasks.runs", body=body)
         return {"runs": [cli.task_run_row(r) for r in d.get("runs", [])]}
+
+    def m_task_pause(self, p):
+        return self.gw().call_json("tasks.pause", path_params={"job_id": _str(p, "id")})
+
+    def m_task_resume(self, p):
+        return self.gw().call_json("tasks.resume", path_params={"job_id": _str(p, "id")})
 
     def m_email(self, p):
         gw = self.gw()

@@ -16,6 +16,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from .update import available_update
+
 MIN_BUN = (1, 3, 14)
 APP_DIR = Path(__file__).parent / "tui"
 SKIP = {"node_modules", ".DS_Store", "__pycache__"}
@@ -191,10 +193,14 @@ def offer_bun_install():
     return usable_bun()
 
 
-def run_app(bun, directory, demo):
+def run_app(bun, directory, demo, update_check=None):
     from . import cli
 
     env = dict(os.environ, MUSE_CLI_PYTHON=sys.executable, MUSE_CLI_PROFILE=cli.PROFILE)
+    env.pop("MUSE_CLI_UPDATE_AVAILABLE", None)
+    latest = available_update(update_check, timeout=2)
+    if latest:
+        env["MUSE_CLI_UPDATE_AVAILABLE"] = latest
     # React's development build is much slower at rendering.
     env.setdefault("NODE_ENV", "production")
     if demo:
@@ -238,7 +244,7 @@ def launch(args, demo=False, bun=None, ask=True):
             return 1
         plain_notice(f"Could not set up the full-screen app ({e})")
         return fallback(args)
-    return run_app(bun, directory, demo)
+    return run_app(bun, directory, demo, getattr(args, "update_check", None))
 
 
 def fallback(args):

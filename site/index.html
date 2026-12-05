@@ -281,7 +281,7 @@
       <a href="#demo">Demo</a>
       <a href="#features">Features</a>
       <a href="#usage">Usage</a>
-      <a class="nav-cta" href="https://github.com/nikships/muse-cli">GitHub ↗</a>
+      <a class="nav-cta" href="https://github.com/ssabv/muse-cli/tree/zh-cn">GitHub ↗</a>
     </div>
   </div>
 </nav>
@@ -293,10 +293,10 @@
       <h1 class="reveal d1">Your Muse agent, <span class="muted">now in your terminal.</span></h1>
       <p class="lede reveal d2">Chat, automate, and manage side chats, feed, goals, ideas, and sessions from the shell. No browser needed after a one-time login.</p>
       <div class="hero-actions reveal d3">
-        <a class="btn primary" href="https://github.com/nikships/muse-cli">View on GitHub</a>
-        <a class="btn ghost" href="https://pypi.org/project/muse-cli/">PyPI</a>
+        <a class="btn primary" href="https://github.com/ssabv/muse-cli/tree/zh-cn">View on GitHub</a>
+        <a class="btn ghost" href="#install">Install</a>
       </div>
-      <p class="hero-meta reveal d3"><span>v0.3.2 on PyPI</span><span>20 GitHub stars</span><span>MIT licensed</span></p>
+      <p class="hero-meta reveal d3"><span>457 gateway methods</span><span>Telegram integration</span><span>MIT licensed</span></p>
     </div>
     <div class="term reveal d2" aria-label="Example terminal session">
       <div class="term-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="term-title">nik — zsh</span></div>
@@ -335,8 +335,8 @@
     <div class="install-grid">
       <div class="cmd reveal">
         <button class="copy" onclick="copy(this)">copy</button>
-        <p class="label">Install from PyPI</p>
-        <code>uv tool install muse-cli <span class="c"># or pipx / pip</span></code>
+        <p class="label">Install from the zh-cn branch</p>
+        <code>uv tool install git+https://github.com/ssabv/muse-cli.git@zh-cn</code>
       </div>
       <div class="cmd reveal d1">
         <button class="copy" onclick="copy(this)">copy</button>
@@ -344,6 +344,7 @@
         <code>muse-cli auth export &amp;&amp; muse-cli status</code>
       </div>
     </div>
+    <p class="reveal">Or run the <a href="https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh">installer</a>; set <code>MUSE_CLI_NO_LAUNCH=1</code> to skip opening the app. Log in first at muse.ai: <code>auth export</code> copies cookies from Firefox on any system or Chromium browsers on macOS, then caches access tokens for up to 15 minutes.</p>
   </section>
 
   <section class="block" id="demo" aria-label="Agent demo">
@@ -358,6 +359,26 @@
     </figure>
   </section>
 
+  <section id="commands" aria-labelledby="commands-h">
+    <h2 id="commands-h">Commands</h2>
+    <p>Run <code>muse-cli</code> with no command for an interactive chat. The rest are one-shot and pipe cleanly into <code>jq</code>, cron, or another agent.</p>
+    <pre><button class="copy" type="button" onclick="copy(this)">copy</button><code>muse-cli status                                 <span class="c"># VM, session count, unread, identity</span>
+muse-cli threads                                <span class="c"># main chat and side chats</span>
+muse-cli history --limit 5                      <span class="c"># recent messages</span>
+muse-cli send "summarize my unread" --wait 120  <span class="c"># send, then wait for the reply</span>
+muse-cli watch --timeout 60                     <span class="c"># tail live agent events</span>
+muse-cli feed --limit 5                         <span class="c"># feed units</span>
+muse-cli goals | jq -r '.[].title'              <span class="c"># goal titles</span>
+muse-cli ideas                                  <span class="c"># idea cards</span>
+muse-cli session-start --title "trip planning"  <span class="c"># new side chat</span></code></pre>
+    <p style="margin-top:14px">For anything without a named command, <code>muse-cli raw</code> calls any of the 457 known gateway methods.</p>
+  </section>
+
+  <section id="skill" aria-labelledby="skill-h">
+    <h2 id="skill-h">Agent skill</h2>
+    <p>The package bundles a skill file. Install it with the <a href="https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh">installer</a>, or run <code>muse-cli update --skill</code>. Coding agents can use it to check on and message your Muse agent; the read-only example is above.</p>
+  </section>
+
   <section class="block" id="features" aria-label="Features">
     <div class="section-head reveal">
       <p class="kicker">Under the hood</p>
@@ -367,7 +388,7 @@
       <div class="feat wide reveal">
         <span class="icon">01 / transport</span>
         <h3>Speaks the real gateway protocol</h3>
-        <p>HTTPS auth, then an encrypted Noise-XX WebSocket straight to your personal VM. No browser, no scraping, no middleman. Token handling included: access and gateway tokens refresh on every run.</p>
+        <p>HTTPS auth, then an encrypted Noise-XX WebSocket straight to your personal VM. No browser, no scraping, no middleman. Short-lived access and gateway tokens are cached privately for faster starts.</p>
       </div>
       <div class="feat narrow reveal d1">
         <span class="icon">02 / output</span>
@@ -381,13 +402,13 @@
       </div>
       <div class="feat wide reveal d1">
         <span class="icon">04 / coverage</span>
-        <h3>258 methods, one escape hatch</h3>
-        <p>Named commands for chat, threads, feed, goals, ideas, and sessions — plus <code>muse-cli raw</code> for calling any of the 258 gateway methods directly when you need the long tail.</p>
+        <h3>457 methods, one escape hatch</h3>
+        <p>Named commands for chat, threads, feed, goals, ideas, and sessions — plus <code>muse-cli raw</code> for calling any of the 457 gateway methods directly when you need the long tail.</p>
       </div>
       <div class="feat half reveal">
         <span class="icon">05 / upkeep</span>
         <h3>Self-updating</h3>
-        <p>Notices new PyPI releases once a day in a terminal. Upgrade with <code>muse-cli update</code>. Never upgrades itself.</p>
+        <p>Notices newer versions on the zh-cn branch once a day in a terminal. Upgrade with <code>muse-cli update</code>. Never upgrades itself.</p>
       </div>
       <div class="feat half reveal d1">
         <span class="icon">06 / protocol notes</span>
@@ -415,11 +436,10 @@
   </section>
 
   <footer>
-    <span>MIT · by <a href="https://github.com/nikships">nikships</a></span>
+    <span>MIT · <a href="https://github.com/ssabv/muse-cli/tree/zh-cn">muse-cli on GitHub</a></span>
     <div class="links">
-      <a href="https://github.com/nikships/muse-cli">GitHub</a>
-      <a href="https://pypi.org/project/muse-cli/">PyPI</a>
-      <a href="https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md">Protocol notes</a>
+      <a href="https://github.com/ssabv/muse-cli/tree/zh-cn">GitHub</a>
+      <a href="https://github.com/ssabv/muse-cli/blob/zh-cn/docs/PROTOCOL.md">Protocol notes</a>
     </div>
   </footer>
 </main>

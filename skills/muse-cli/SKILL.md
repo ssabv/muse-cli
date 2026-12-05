@@ -28,8 +28,10 @@ own isolated environment) and this skill (to `~/.agents/skills/muse-cli`; on a
 Grok Bot box to `/home/box/skill-assets/muse-cli`; `MUSE_CLI_SKILLS`
 overrides). CLI only? Use that same `uv tool install git+...` line, or
 `pipx install git+https://github.com/ssabv/muse-cli.git@zh-cn`. Never
-install `muse-cli` from PyPI: it lacks the fork's fixes. The command is `muse-cli` (`muse` clashes
-with Muse Code, don't use it). Verify before continuing:
+install `muse-cli` from PyPI: it lacks the fork's fixes. Add
+`MUSE_CLI_NO_LAUNCH=1` before `bash` to install without opening the app.
+The command is `muse-cli` (`muse` clashes with Muse Code, don't use it).
+Verify before continuing:
 
 ```bash
 command -v muse-cli
@@ -176,6 +178,7 @@ muse-cli status    # VM id, chat count, unread, identity: install + auth proven
 muse-cli threads                                        # main chat + side chats (session_ids)
 muse-cli history --limit 5                              # recent main-chat messages
 muse-cli history --thread <session-id> --limit 5        # one side chat
+muse-cli search "query" --limit 10                      # search messages across chats (--thread for one)
 muse-cli send "message" --wait 120                      # send + wait for the reply
 muse-cli send "message" --thread <session-id> --wait 0  # fire and forget to a side chat
 muse-cli watch --timeout 60                             # tail live agent events
@@ -187,19 +190,32 @@ muse-cli files --limit 20                               # images/videos the agen
 muse-cli download <seq|message-id|sandbox://...> -o DIR # save them locally
 muse-cli history --limit 3 --download DIR               # save files from these messages
 muse-cli send "make an image of X" --wait 300 --download DIR
+muse-cli activity --limit 20                            # recent agent activity log
 muse-cli feed --limit 5                                 # also: feed-status, feed-prompt
-muse-cli goals                                          # one goal: muse-cli goal <id>
+muse-cli goals                                          # one goal: muse-cli goal <id>; actions: goal-actions <id>
 muse-cli ideas                                          # one idea: muse-cli idea <id>
 muse-cli unread
 muse-cli seen <thread-id>
-muse-cli tasks                                          # scheduled tasks (id, schedule, next_run)
+muse-cli tasks                                          # scheduled tasks (id, enabled, pausable, schedule, next_run)
 muse-cli task-runs --job <task-id> --limit 5            # what recent runs did
+muse-cli connectors --connected                         # integrations (--search Q, or one: connector <id>)
+muse-cli connector-webhooks <id>                        # webhook sources (--account <account-id>)
+muse-cli spaces                                         # list your Muse Spaces
+muse-cli space-side-chat <slug-or-id>                   # show the side chat linked to a Space
+muse-cli space-share <slug>                             # share status (--settings, --review)
+muse-cli space-export <slug> -o DIR/                    # download a Space as standalone HTML (trailing / creates dir)
+muse-cli space-template tables <slug>                   # inspect template tables (110 s default timeout)
+muse-cli space-template card <link>                     # preview a template gallery card
 muse-cli voices --search calm --limit 5                 # voice catalog; --gender F|M|N --accent --tone
 muse-cli voice                                          # current voice
 muse-cli email                                          # Muse Mail mailbox + threads
 muse-cli email-thread <thread-id>                       # also: email-message <id>
 muse-cli email-attachment <message-id> <index> -o DIR
 muse-cli peers                                          # Trusted Network status / connected agents
+muse-cli peers-suggestions [--search Q]                 # also: peers-inbox, peers-invite-link <id>
+muse-cli nodes                                          # paired devices
+muse-cli travelers                                      # saved traveler profiles
+muse-cli avatar                                         # avatar assets (--videos for avatar videos)
 muse-cli export-data -o DIR                             # full data export ZIP (can be hundreds of MB)
 ```
 
@@ -207,10 +223,19 @@ Management (visible side effects, confirm with the user first when destructive):
 
 ```bash
 muse-cli feed-react <unit-id> love
-muse-cli idea-exec <idea-id>          # the agent acts on the idea (real work)
-muse-cli task-run <task-id>           # runs a scheduled task now (real work)
-muse-cli session-start --title "x"    # new side chat
-muse-cli session-rename <id> "title"  # also: pin, unpin, archive, unarchive, delete
+muse-cli idea-exec <idea-id>                      # the agent acts on the idea (real work)
+muse-cli task-run <task-id>                       # runs a scheduled task now (real work)
+muse-cli task-pause <task-id>                     # pause a recurring task; task-resume <id>, task-delete <id>
+muse-cli delete-turn <message-id> [--thread ID]   # delete a conversation turn
+muse-cli delete-message <message-id> [--thread ID]# delete one message (when enabled on the VM)
+muse-cli connector-reconnect <id> [--account ID]  # get an OAuth reconnect URL
+muse-cli space-rename <slug> "new name"
+muse-cli space-side-chat <slug-or-id> --set <id>  # link a side chat (--clear to unlink)
+muse-cli space-template publish <slug>            # publish a Space template; withdraw <slug> to unpublish
+muse-cli peers-accept <delivery-id>               # also: peers-connect <id>, peers-confirm <id>
+muse-cli node-rename <node-id> "name"
+muse-cli session-start --title "x"                # new side chat
+muse-cli session-rename <id> "title"              # also: pin, unpin, archive, unarchive, delete
 muse-cli wake
 muse-cli redeem <CODE>                # redeem a friend's invite code: one-time, ask first
 ```
@@ -386,9 +411,9 @@ Muse's current turn from the terminal (`chat.cancel`).
 
 ## Escape hatch
 
-`muse-cli raw <method> --body '{...}' [--param k=v]` calls any of the 402
-gateway methods in `routes.json`. Prefer the named commands above; use raw
-only for methods with no wrapper.
+`muse-cli raw <method> --body '{...}' [--param k=v] [--query k=v] [-o FILE]`
+calls any of the 457 gateway methods in `routes.json`. Prefer the named
+commands above; use raw only for methods with no wrapper.
 
 ## Gotchas
 
@@ -404,10 +429,18 @@ only for methods with no wrapper.
   may be missing.
 - `idea-exec --thread` may be ignored by the server; the run can land in the
   main chat.
-- Muse Mail, the Trusted Network (`peers`) and some other features are
-  enabled per account. `email` failing with `email_not_enabled` (exit 3) means
-  the account has no Muse Mail, not a broken install. `peers` prints
-  `availability: "disabled"` and a note when the Trusted Network is off.
+- Muse Mail, the Trusted Network (`peers`), Space templates, and single-message
+  deletion are enabled per account/VM. `email` failing with
+  `email_not_enabled` or `email_upstream_rejected` (`emailMailboxNotFound`,
+  exit 3) means the account has no Muse Mail, not a broken install. `peers`
+  prints `availability: "disabled"` and a note when the Trusted Network is off.
+- `delete-turn` deletes a whole turn and works on current VMs;
+  `delete-message` deletes one message when enabled (otherwise exits 3 with
+  `chat.delete_message is disabled`).
+- `connector-reconnect` on a multi-account connector (such as `github` or
+  `gmail`) requires `--account <account-id>` (get ids from `connector <id>`).
+- `space-side-chat` accepts either a Space UUID or its slug from `spaces`.
+  `space-template tables` defaults to the server's 110 s timeout.
 - `export-data` writes the user's entire agent data (workspace, chats) to
   disk. It takes about 20 s for a few hundred MB. Run it only when asked, and
   keep the ZIP private.
@@ -428,10 +461,14 @@ only for methods with no wrapper.
 - The gateway API is unversioned. Whole classes of calls failing at once means
   the protocol drifted: see `docs/PROTOCOL.md` for the re-derivation notes,
   don't guess at crypto or framing.
+- A WebSocket upgrade HTTP 502, 503, or 504 is retried automatically. It is
+  not an expired login. In the full-screen app, press R to retry or L to read
+  the browser login again if needed.
 - Respect rate limits. Writes (send, react, execute, session ops) act as the
   user in their agent: announce them before running, never loop them.
 - A stderr line `A new release of muse-cli is available` is an upgrade
-  notice: the fork's main has a newer version. Upgrade with `muse-cli update`
-  (reinstalls from the fork; a source checkout prints the `git pull` to run
-  instead). The check runs at most once a day, only in a terminal, and never changes the install
-  by itself. `MUSE_NO_UPDATE_CHECK=1` silences it.
+  notice, not a failed command: the `zh-cn` branch has a newer version.
+  Upgrade with `muse-cli update`, which also refreshes this skill
+  (`muse-cli update --skill` refreshes only the skill). The check runs at
+  most once a day, shows updates in the full-screen app too, and never
+  changes the install by itself. `MUSE_NO_UPDATE_CHECK=1` silences it.

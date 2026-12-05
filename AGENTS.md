@@ -77,6 +77,44 @@
   holds it), `needs_approval`, `failed`, `timeout`. `send --text` prints the
   reply as plain text instead of JSON.
 
+- `src/muse_cli/cli.py`: argparse setup (`main()`), every `cmd_*` command,
+  config loading, and `auth export` (direct Firefox read anywhere, Chromium on macOS,
+  `agent-browser` elsewhere).
+- `src/muse_cli/browsers.py`: direct read of the muse.ai login from Firefox (any OS) or
+  Chromium browsers on macOS (`auth export`), no network.
+- `src/muse_cli/gateway.py`: `Gateway` client (tokens, Noise transport,
+  request/subscribe/download), `AuthError`, `GatewayError`, `load_cookies`.
+- `src/muse_cli/chat.py`: the plain interactive REPL (`muse-cli chat`, and
+  bare `muse-cli` when the full-screen app can't run).
+- `src/muse_cli/tui.py`: launcher for the full-screen app (`muse-cli tui`,
+  bare `muse-cli` on a terminal with Bun). Copies `src/muse_cli/tui` to
+  `~/.cache/muse-cli/tui/<hash>`, runs `bun install`, then the app.
+- `src/muse_cli/tui/`: the full-screen app, TypeScript on OpenTUI (React) and
+  Bun. It is the one non-Python part, and talks to muse.ai only through
+  `src/muse_cli/bridge.py`, a JSON-lines process over pipes. `demo.py` is the
+  made-up backend for `--demo`. Read `docs/TUI.md` before changing the
+  protocol.
+- `src/muse_cli/update.py`: daily version notice for the `zh-cn` branch and
+  `muse-cli update`, which also refreshes an installed skill.
+- `src/muse_cli/skill.py`: copies the bundled `SKILL.md` to
+  `~/.agents/skills/muse-cli` (`MUSE_CLI_SKILLS` overrides the root). The wheel
+  carries `skills/muse-cli/SKILL.md` as `muse_cli/SKILL.md` via
+  `force-include` in `pyproject.toml`, so keep that mapping.
+- `src/muse_cli/routes.json`, `desc0.bin`, `desc1.bin`: the 457 gateway
+  methods and the protobuf descriptors for the framing. Generated data, so do
+  not hand-edit.
+- `src/muse_cli/__init__.py`: holds `__version__`, the only place the version
+  lives. `pyproject.toml` reads it.
+- `tests/`: `unittest` tests, no network needed.
+- `scripts/bump_version.py`: release version bump helper.
+- `scripts/extract_routes.py`: regenerates `routes.json`, `desc0.bin` and
+  `desc1.bin` from the live web bundle (needs a working login). Run it instead
+  of editing those files.
+- `skills/muse-cli/SKILL.md`: the agent skill that `install.sh` copies to
+  `~/.agents/skills/muse-cli`.
+- `install.sh`: installs the CLI with `uv tool` plus the skill.
+- `site/`, `firebase.json`, `.firebaserc`: static landing page for Firebase
+  Hosting project `muse-cli-web`. No workflow deploys it.
 
 ## Approvals and auto-approve
 
@@ -155,14 +193,22 @@ Stop and report if any step fails.
    git tag -l 'v*'
    ```
 
+   For feature or route changes, keep the relevant docs in sync:
+   - `README.md` (usage and development tree)
+   - `skills/muse-cli/SKILL.md` (command list and gotchas)
+   - the `--help` text in `cli.py`
+   - `docs/PROTOCOL.md`, if you learn a new server quirk
+   - the 457-route count in the README, skill, and `site/index.html`, if
+     `routes.json` changes
+
 2. **Check the working tree.** Be on `zh-cn`, up to date with `github/zh-cn`
    (`ssabv/muse-cli`), with no uncommitted changes
    (`git status -sb`). Git author identity must already be configured; never
    set it yourself.
 
-3. **Bump the version** in `src/muse_cli/__init__.py`, nothing else.
-   `pyproject.toml` reads it from there (`dynamic = ["version"]`); don't add a
-   version to `pyproject.toml`.
+3. **Bump the version** in `src/muse_cli/__init__.py` and any other file that
+   explicitly defines it. `pyproject.toml` reads it from `__init__.py`
+   (`dynamic = ["version"]`), so do not add a duplicate version there.
 
 4. **Test locally** (no CI will do it for you):
 

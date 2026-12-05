@@ -262,6 +262,15 @@ class FramingTest(unittest.TestCase):
 
 
 class ErrorKindTest(unittest.TestCase):
+    def test_problem_detail_uses_server_reason(self):
+        problem = {"type": "emailMailboxNotFound", "title": "Email Mailbox Not Found",
+                   "detail": "The requested Muse VM does not have a mailbox.", "status": 404}
+        message = json.dumps(problem)
+        payload = json.dumps({"ok": False, "error": {"code": "email_upstream_rejected", "message": message}})
+        self.assertEqual(bridge.server_reason(GatewayError(404, payload)),
+                         ("emailMailboxNotFound", problem["detail"]))
+        self.assertEqual(bridge.server_reason(GatewayError(502, payload)), ("email_upstream_rejected", message))
+
     def call(self, b, method, params=None):
         try:
             return {"result": b.dispatch(method, params or {})}
@@ -620,6 +629,11 @@ class DemoBridgeTest(unittest.TestCase):
         tasks = self.call("tasks")["tasks"]
         self.assertEqual(len(tasks), 4)
         self.assertEqual(tasks[0]["schedule"], "daily@07:30:00")
+        self.assertTrue(tasks[0]["pausable"])
+        self.assertEqual(self.call("task_pause", id="demo-task-1")["enabled"], False)
+        self.assertFalse([t for t in self.call("tasks")["tasks"] if t["id"] == "demo-task-1"][0]["enabled"])
+        self.assertEqual(self.call("task_resume", id="demo-task-1")["enabled"], True)
+        self.assertTrue([t for t in self.call("tasks")["tasks"] if t["id"] == "demo-task-1"][0]["enabled"])
         self.assertTrue(self.call("task_runs")["runs"])
         mail = self.call("email")
         self.assertEqual(len(mail["threads"]), 3)

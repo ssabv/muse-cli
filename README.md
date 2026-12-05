@@ -4,11 +4,10 @@
 
 Talk to your personal muse.ai AI agent from the terminal.
 
-[![Version](https://img.shields.io/github/v/tag/thoitiettxl-cyber/muse-cli?style=for-the-badge&label=version)](https://github.com/thoitiettxl-cyber/muse-cli/tags)
-[![Python](https://img.shields.io/badge/python-3.10%2B-blue?style=for-the-badge)](https://github.com/thoitiettxl-cyber/muse-cli/blob/main/pyproject.toml)
-[![Downloads](https://img.shields.io/pepy/dt/muse-cli?style=for-the-badge)](https://pepy.tech/project/muse-cli)
-[![License: MIT](https://img.shields.io/github/license/nikships/muse-cli?style=for-the-badge)](https://github.com/nikships/muse-cli/blob/main/LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/nikships/muse-cli?style=for-the-badge)](https://github.com/nikships/muse-cli/stargazers)
+[![Version](https://img.shields.io/github/v/tag/ssabv/muse-cli?style=for-the-badge&label=version)](https://github.com/ssabv/muse-cli/tags)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue?style=for-the-badge)](https://github.com/ssabv/muse-cli/blob/zh-cn/pyproject.toml)
+[![License: MIT](https://img.shields.io/github/license/ssabv/muse-cli?style=for-the-badge)](https://github.com/ssabv/muse-cli/blob/zh-cn/LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/ssabv/muse-cli?style=for-the-badge)](https://github.com/ssabv/muse-cli/stargazers)
 [![Website](https://img.shields.io/badge/website-live-3fb950?style=for-the-badge)](https://muse-cli-web.web.app)
 
 </div>
@@ -22,7 +21,7 @@ A command-line client for your personal muse.ai AI agent: chat from the terminal
 - **A full-screen app:** `muse-cli` opens a chat app built on [OpenTUI](https://github.com/anomalyco/opentui), with your chats, feed, goals, ideas, tasks, mail and files a keystroke away.
 - **Chat from the shell:** send a message and get the agent's reply back as JSON.
 - **Script it:** every command prints JSON, so it pipes into `jq`, cron jobs, and other AI agents.
-- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 402 gateway methods.
+- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 457 gateway methods.
 - **Agent-ready:** ships an agent skill so coding agents can drive your muse.ai agent for you.
 
 ## Agents driving agents
@@ -31,7 +30,7 @@ Prompt a coding agent, it activates the muse-cli skill and runs read-only
 commands for you. Live session below: a Droid worker runs `muse-cli status`
 and `muse-cli goals`, then reports back.
 
-![Droid agent using muse-cli to check status and goals](https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main/assets/demo-agent.png)
+![Droid agent using muse-cli to check status and goals](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/demo-agent.png)
 
 ## Quick Start
 
@@ -41,8 +40,9 @@ uv tool install git+https://github.com/ssabv/muse-cli.git@zh-cn   # or: pipx ins
 
 The command is `muse-cli`. The name `muse` belongs to Muse Code on many machines.
 
-Want the agent skill too? The installer sets up the CLI and copies the skill
-to `~/.agents/skills/muse-cli`:
+The installer sets up the CLI, copies the skill to `~/.agents/skills/muse-cli`,
+and opens Muse in the same terminal. If it’s your first time, follow the
+sign-in prompt there:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash
@@ -50,11 +50,13 @@ curl -fsSL https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | b
 
 On a fresh Debian/Ubuntu (also Fedora, Arch, Alpine) the installer adds missing `curl`, `git` and CA certificates with the system package manager (via `sudo` when not root), installs `uv`, and puts `muse-cli` on your PATH for new terminals. No curl yet? Use `wget -qO- https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash`.
 
-Upgrade with `muse-cli update`. In a terminal it also checks the fork's main branch once a day and, when a newer version exists, prints that command on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
+For install only, replace `| bash` with `| MUSE_CLI_NO_LAUNCH=1 bash`.
+CI and installs without a terminal skip the launch automatically.
 
-Logging in is a separate one-time step. On a Mac it is one command, run after
-you have logged in at https://muse.ai/ in your browser. Follow
-[Log in once](#log-in-once) before running any other command.
+Upgrade with `muse-cli update`. It also refreshes the bundled agent skill; `muse-cli update --skill` refreshes or installs only the skill. In a terminal it checks the `zh-cn` branch once a day and shows newer versions in the full-screen app and on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
+
+If you installed with uv, pipx, or pip instead, follow [Log in once](#log-in-once)
+before running commands that talk to Muse.
 
 ## Log in once
 
@@ -63,6 +65,8 @@ cookies to `~/.config/muse-cli/cookies.txt` (mode `600`, only your user can
 read it), and after that talks to muse.ai directly. Access tokens are reused
 for up to 15 minutes (`tokens.json`, mode `600`), so commands start fast. When a command later says the cookies expired, repeat
 this section.
+
+If the full-screen app can't connect, press **R** to retry or **L** to read your browser login again. A gateway 502, 503, or 504 is retried automatically and does not mean you were signed out.
 
 ### Easiest, on any system: Firefox
 
@@ -229,23 +233,45 @@ muse-cli history --limit 3 --download ./out       # save files from these messag
 muse-cli send "make a cat video" --wait 300 --download ./out   # waits for the chat to go quiet (15 s), at most --wait
 muse-cli watch --thread <session-id>              # tail one side chat
 
+muse-cli search "flight" --limit 10               # search messages across chats (--thread for one chat)
+muse-cli delete-turn <message-id>                 # delete a turn (--thread for a side chat)
+muse-cli delete-message <message-id>              # delete one message (when enabled on the VM)
 muse-cli unread                                   # unread counts
+muse-cli activity --limit 20                      # recent agent activity
 muse-cli feed --limit 5
 muse-cli feed-status                              # also: feed-prompt
 muse-cli feed-react <unit-id> love                # or like, dislike
-muse-cli goals                                    # one goal: muse-cli goal <id>
+muse-cli goals                                    # one goal: muse-cli goal <id>; actions: goal-actions <id>
 muse-cli ideas                                    # one idea: muse-cli idea <id>
 muse-cli idea-exec <idea-id>                      # agent acts on the idea
 
 muse-cli tasks                                    # scheduled tasks (reminders, recurring jobs)
 muse-cli task-runs --job <task-id> --limit 5      # recent runs, all tasks without --job
 muse-cli task-run <task-id>                       # run a scheduled task now
+muse-cli task-pause <task-id>                     # pause a recurring task; resume with task-resume <id>
+muse-cli task-delete <task-id>                    # delete a scheduled task
+
+muse-cli connectors --connected                   # integrations (--search Q, or one: connector <id>)
+muse-cli connector-webhooks <id>                  # webhook sources (--account <account-id>)
+muse-cli connector-reconnect <id>                 # reconnect URL (--account <account-id>)
+
+muse-cli spaces                                   # list your Muse Spaces
+muse-cli space-rename <slug> "new name"           # rename a Space
+muse-cli space-side-chat <slug-or-id>             # get/set linked side chat (--set <id> | --clear)
+muse-cli space-share <slug>                       # share status (--settings, --review)
+muse-cli space-export <slug> -o ./out/            # download a Space as standalone HTML (trailing / creates dir)
+muse-cli space-template publish <slug>            # also: withdraw <slug>, tables <slug>, card <link>
+
 muse-cli voices --gender F --accent British       # voice catalog; also --search, --tone
 muse-cli voice                                    # the agent's current voice
 muse-cli email                                    # Muse Mail: mailbox + threads (--cursor for more)
 muse-cli email-thread <thread-id>                 # messages in a thread; also email-message <id>
 muse-cli email-attachment <message-id> 0 -o ./out # save attachment number 0
 muse-cli peers                                    # Trusted Network status and connected agents
+muse-cli peers-suggestions --search "name"        # also: peers-inbox, peers-accept, peers-connect, peers-confirm, peers-invite-link
+muse-cli nodes                                    # paired devices; rename with node-rename <id> "name"
+muse-cli travelers                                # saved traveler profiles
+muse-cli avatar                                   # avatar assets (--videos for avatar videos)
 muse-cli export-data -o ./out                     # download all your agent's data as a ZIP
 
 muse-cli session-start --title "trip planning"    # new side chat
@@ -267,12 +293,12 @@ echo hi | muse-cli fs write data/hi.txt           # stdin -> file (--append)
 muse-cli fs edit docs/notes.md --replace OLD NEW  # or no flags: opens $EDITOR
 muse-cli fs mkdir data/new ; muse-cli fs mv a b [-f] ; muse-cli fs rm PATH [-r] --yes
 
-muse-cli raw <method> --body '{}'                 # escape hatch: any of 258 gateway methods
+muse-cli raw <method> --body '{}'                 # escape hatch: any of 457 gateway methods (--param, --query, -o)
 ```
 
 ### The full-screen app
 
-![The muse-cli full-screen app in demo mode](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/tui.png)
+![The muse-cli full-screen app in demo mode](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/tui.png)
 
 On a terminal, `muse-cli` opens a full-screen app built on
 [OpenTUI](https://github.com/anomalyco/opentui). It needs
@@ -280,10 +306,12 @@ On a terminal, `muse-cli` opens a full-screen app built on
 The first run copies the app to `~/.cache/muse-cli/tui` and installs its
 dependencies, which takes a few seconds once per release.
 
-- Replies stream in as they arrive, with Markdown, code blocks and file chips.
-  Press Enter on a file to save it to `~/Downloads/muse`.
-- Your chats sit on the left. `Tab` moves between them and the message box,
-  `Ctrl+N` starts a side chat.
+- Replies stream in as they arrive, with Markdown, code blocks and attachments.
+  Click Download in a reply, or press Enter on a file in the Files tab, to
+  save it to `~/Downloads/muse`.
+- `Tab` focuses the chat list. When it isn't docked, it opens over the current
+  view without rewrapping it. `Ctrl+B` pins or hides the list; `Ctrl+N` starts
+  a side chat.
 - `Ctrl+K` jumps to any chat, space or action. `Alt+1` to `Alt+7` open Chat,
   Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
   every shortcut.
@@ -438,11 +466,11 @@ reply, the token is never logged, and network errors back off and retry.
 
 ## How it works
 
-![how muse-cli connects](https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main/assets/how-it-works.webp)
+![how muse-cli connects](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/how-it-works.webp)
 
-![muse-cli connection flow](https://raw.githubusercontent.com/thoitiettxl-cyber/muse-cli/main/assets/flow.webp)
+![muse-cli connection flow](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/flow.webp)
 
-See [docs/PROTOCOL.md](https://github.com/thoitiettxl-cyber/muse-cli/blob/main/docs/PROTOCOL.md)
+See [docs/PROTOCOL.md](https://github.com/ssabv/muse-cli/blob/zh-cn/docs/PROTOCOL.md)
 for the full protocol notes, including the method table and the server quirks
 found during reverse engineering.
 
@@ -450,12 +478,9 @@ found during reverse engineering.
 
 | Resource | Description |
 |----------|-------------|
-| [skills/muse-cli/SKILL.md](https://github.com/thoitiettxl-cyber/muse-cli/blob/main/skills/muse-cli/SKILL.md) | Agent skill: install check, auth setup, command reference |
-| [docs/PROTOCOL.md](https://github.com/thoitiettxl-cyber/muse-cli/blob/main/docs/PROTOCOL.md) | Gateway protocol reference: auth chain, Noise transport, framing, method quirks |
-| [routes.json](https://github.com/thoitiettxl-cyber/muse-cli/blob/main/src/muse_cli/routes.json) | All 258 gateway methods with paths and services |
-| [skills/muse-cli/SKILL.md](https://github.com/nikships/muse-cli/blob/main/skills/muse-cli/SKILL.md) | Agent skill: install check, auth setup, command reference |
-| [docs/PROTOCOL.md](https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md) | Gateway protocol reference: auth chain, Noise transport, framing, method quirks |
-| [routes.json](https://github.com/nikships/muse-cli/blob/main/src/muse_cli/routes.json) | All 402 gateway methods with paths and services |
+| [skills/muse-cli/SKILL.md](https://github.com/ssabv/muse-cli/blob/zh-cn/skills/muse-cli/SKILL.md) | Agent skill: install check, auth setup, command reference |
+| [docs/PROTOCOL.md](https://github.com/ssabv/muse-cli/blob/zh-cn/docs/PROTOCOL.md) | Gateway protocol reference: auth chain, Noise transport, framing, method quirks |
+| [routes.json](https://github.com/ssabv/muse-cli/blob/zh-cn/src/muse_cli/routes.json) | All 457 gateway methods with paths and services |
 | `muse-cli raw --help` | Escape hatch for calling any gateway method directly |
 
 ## Development
@@ -474,7 +499,7 @@ muse-cli/
 assets/              README artwork (generated with Muse Image) and app screenshots
 docs/PROTOCOL.md     protocol reference for re-derivation
 docs/TUI.md          the full-screen app and its bridge protocol
-scripts/             release version bump (used by CI), route table extractor
+scripts/             release version bump helper, route table extractor
 site/                landing page (Firebase Hosting)
 skills/muse-cli/     agent skill
 src/muse_cli/
@@ -487,10 +512,9 @@ src/muse_cli/
   browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   conn.py            shared warm connection: heartbeat, reconnect, retries
-  routes.json        258 gateway methods extracted from the web client
+  routes.json        457 gateway methods extracted from the web client
   update.py          daily update notice and `muse-cli update`
   skill.py           installs and refreshes the bundled agent skill
-  routes.json        402 gateway methods extracted from the web client
   desc0.bin          protobuf descriptors for the wire framing
   desc1.bin
 tests/               unit tests (no network)
@@ -498,19 +522,19 @@ install.sh           CLI + skill installer
 pyproject.toml
 ```
 
-See [AGENTS.md](https://github.com/nikships/muse-cli/blob/main/AGENTS.md) for
-release flow and contributor notes. Merging to `main` publishes a release.
+See [AGENTS.md](https://github.com/ssabv/muse-cli/blob/zh-cn/AGENTS.md) for
+the release flow and contributor notes. Releases are installed from `zh-cn`.
 
 ## Setup notes
 
 - Login is the [Log in once](#log-in-once) section above. Cookies live at
   `~/.config/muse-cli/cookies.txt` (mode 600), or in
   `~/.config/muse-cli/profiles/NAME/` for a named [profile](#profiles).
-  Access and gateway tokens are fetched fresh on every run.
-- `auth export` reads those cookies from Google Chrome through
-  [agent-browser](https://github.com/vercel-labs/agent-browser). Chrome has
-  to be open, with remote debugging on
-  (`chrome://inspect/#remote-debugging`) and a logged-in muse.ai tab in front.
+  Access and gateway tokens are cached for up to 15 minutes in a private
+  `tokens.json` file in the active profile.
+- `auth export` reads Firefox directly on any system, Chromium browsers
+  directly on macOS, or Chrome through
+  [agent-browser](https://github.com/vercel-labs/agent-browser) elsewhere.
 - Respect muse.ai's terms and rate limits. Internal APIs are unversioned and
   can change; if calls fail, re-derive from a fresh app bundle.
 
@@ -519,18 +543,18 @@ release flow and contributor notes. Merging to `main` publishes a release.
 Issues and PRs welcome. If the protocol drifts, the most useful contribution
 is a note of which method broke and the new server error text.
 
-<a href="https://github.com/nikships/muse-cli/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=nikships/muse-cli" />
+<a href="https://github.com/ssabv/muse-cli/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=ssabv/muse-cli" />
 </a>
 
 ## License
 
-MIT. See [LICENSE](https://github.com/nikships/muse-cli/blob/main/LICENSE).
+MIT. See [LICENSE](https://github.com/ssabv/muse-cli/blob/zh-cn/LICENSE).
 
 ---
 
 <div align="center">
 
-[![Star History Chart](https://api.star-history.com/svg?repos=nikships/muse-cli&type=Date)](https://star-history.com/#nikships/muse-cli&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=ssabv/muse-cli&type=Date)](https://star-history.com/#ssabv/muse-cli&Date)
 
 </div>

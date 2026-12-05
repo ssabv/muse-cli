@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { Bridge, BridgeError, type Transport } from "../src/bridge"
 import { Controller, countUnread } from "../src/controller"
-import { ago, cadence, clock, fileName, fuzzyScore, parseDate, plural, truncate, when, zone } from "../src/format"
-import { goalDetail, ideaDetail, sortTasks, taskDetail, taskName } from "../src/components/Panels"
+import { ago, cadence, clock, fileName, fuzzyScore, parseDate, plural, truncate, truncateTitle, when, zone } from "../src/format"
+import { goalDetail, ideaDetail, runOutcome, runPreview, sortTasks, taskName } from "../src/components/Panels"
 import { recallList } from "../src/components/Composer"
 import { Store, mergeMessages } from "../src/store"
 import { createFakeTransport } from "./fake"
@@ -257,6 +257,67 @@ describe("Controller", () => {
     await ctl.send("/shrug at this")
     expect(fake.sent.find((r) => r.method === "send")?.params.text).toBe("/shrug at this")
   })
+
+  test("toggleTask pauses or resumes pausable tasks and skips fixed ones", async () => {
+    const p = pipe()
+    const store = new Store()
+    const ctl = new Controller(new Bridge(p.t), store)
+    await ctl.toggleTask({ id: "once", title: "One-off", enabled: true, pausable: false })
+    expect(p.sent.length).toBe(0)
+    expect(store.get().toasts.some((t) => t.text.includes("can't be paused"))).toBe(true)
+
+    const t1 = { id: "t1", title: "Briefing", enabled: true, pausable: true, next_run: "2026-12-04T08:00:00Z" }
+    const t2 = { id: "t2", title: "Plants", enabled: true, pausable: true, next_run: "2026-12-04T09:00:00Z" }
+    store.set({ tasks: { status: "ready", data: { tasks: [t1, t2], runs: [] } }, selected: { ...store.get().selected, tasks: 0 } })
+
+    const pauseDone = ctl.toggleTask(t1)
+    const pauseReq = JSON.parse(p.sent.at(-1)!)
+    expect(pauseReq.method).toBe("task_pause")
+    expect(pauseReq.params).toEqual({ id: "t1" })
+    p.push({ id: pauseReq.id, result: { job_id: "t1", enabled: false, changed: true } })
+    await until(() => p.sent.length >= 3)
+    const tasksReq1 = JSON.parse(p.sent[1]!)
+    const runsReq1 = JSON.parse(p.sent[2]!)
+    const t1Paused = { ...t1, enabled: false }
+    p.push({ id: tasksReq1.id, result: { tasks: [t1Paused, t2] } })
+    p.push({ id: runsReq1.id, result: { runs: [] } })
+    await pauseDone
+    // Pausing moves t1 after enabled tasks; selection should follow t1 to index 1.
+    expect(store.get().selected.tasks).toBe(1)
+
+    // Pressing p again resumes the same selected task and follows it back to index 0.
+    const selectedAfterPause = sortTasks(store.get().tasks.data!.tasks)[store.get().selected.tasks]!
+    expect(selectedAfterPause.id).toBe("t1")
+    const resumeDone = ctl.toggleTask(selectedAfterPause)
+    const resumeReq = JSON.parse(p.sent.at(-1)!)
+    expect(resumeReq.method).toBe("task_resume")
+    expect(resumeReq.params).toEqual({ id: "t1" })
+    p.push({ id: resumeReq.id, result: { job_id: "t1", enabled: true, changed: true } })
+    await until(() => p.sent.length >= 6)
+    const tasksReq2 = JSON.parse(p.sent[4]!)
+    const runsReq2 = JSON.parse(p.sent[5]!)
+    p.push({ id: tasksReq2.id, result: { tasks: [t1, t2] } })
+    p.push({ id: runsReq2.id, result: { runs: [] } })
+    await resumeDone
+    expect(store.get().selected.tasks).toBe(0)
+
+    // Moving from t1 to t2 while t1's pause is in flight keeps t2 selected after re-sort.
+    const t3 = { id: "t3", title: "Digest", enabled: true, pausable: true, next_run: "2026-12-04T10:00:00Z" }
+    store.set({ tasks: { status: "ready", data: { tasks: [t1, t2, t3], runs: [] } }, selected: { ...store.get().selected, tasks: 0 } })
+    const inFlight = ctl.toggleTask(t1)
+    const pauseReq2 = JSON.parse(p.sent.at(-1)!)
+    store.set((s) => ({ selected: { ...s.selected, tasks: 1 } })) // user moves to t2 before response arrives
+    p.push({ id: pauseReq2.id, result: { job_id: "t1", enabled: false, changed: true } })
+    await until(() => p.sent.length >= 9)
+    const tasksReq3 = JSON.parse(p.sent[7]!)
+    const runsReq3 = JSON.parse(p.sent[8]!)
+    p.push({ id: tasksReq3.id, result: { tasks: [t1Paused, t2, t3] } })
+    p.push({ id: runsReq3.id, result: { runs: [] } })
+    await inFlight
+    // After re-sort [t2, t3, t1Paused], selection must remap to index 0 (t2), not stay at 1 (t3).
+    expect(store.get().selected.tasks).toBe(0)
+    expect(sortTasks(store.get().tasks.data!.tasks)[store.get().selected.tasks]!.id).toBe("t2")
+  })
 })
 
 describe("helpers", () => {
@@ -294,11 +355,15 @@ describe("helpers", () => {
     const sorted = sortTasks([t("off", false, null), t("later", true, "2026-11-09 09:00"), t("soon", true, "2026-11-08 15:00")])
     expect(sorted.map((x) => x.id)).toEqual(["soon", "later", "off"])
     expect(taskName({ id: "heartbeat", title: "", mode: "heartbeat" })).toBe("Heartbeat check-in")
-    const md = taskDetail({ id: "x", title: "x", enabled: false, schedule: "runonce@2020-01-01T09:00:00" }, [
-      { run_id: "r", job_id: "x", status: "succeeded", scheduled: "2020-01-01 09:00", summary: '{"results":[]}' },
-    ])
-    expect(md).toContain("**Status** · done")
-    expect(md).not.toContain("results")
+    expect(runOutcome({ run_id: "r", job_id: "x", status: "succeeded", summary: '{"results":[]}' })).toMatchObject({ label: "Completed", note: "" })
+    expect(runOutcome({ run_id: "f", job_id: "x", status: "completed", error: "Couldn't read a | b" })).toMatchObject({ label: "Failed", note: "Couldn't read a | b" })
+    expect(runOutcome({ run_id: "s", job_id: "x", status: "succeeded", summary: "Skipped: nothing to do" })).toMatchObject({ label: "Skipped", note: "nothing to do" })
+  })
+
+  test("task summaries shorten known diagnostics without reclassifying unrelated notes", () => {
+    expect(runPreview("heartbeat because HEARTBEAT.md has no instructions; no heartbeat inference was started.")).toBe("No heartbeat instructions")
+    expect(runPreview("duplicatescheduledoccurrence: 1, runinprogress: 0")).toBe("Duplicate scheduled run")
+    expect(runPreview("duplicatescheduledoccurrence: 0, runinprogress: 1")).toBe("duplicatescheduledoccurrence: 0, runinprogress: 1")
   })
 
   test("goal and idea details read as prose, not field dumps", () => {
@@ -344,6 +409,9 @@ describe("helpers", () => {
     expect(truncate("hello world", 8)).toBe("hello w…")
     expect(truncate("日本語のテキスト", 7)).toBe("日本語…")
     expect(truncate("short", 10)).toBe("short")
+    expect(truncateTitle("Daily planning for Friday", 16)).toBe("Daily planning…")
+    expect(truncateTitle("Daily planning for Friday", 16, true)).toBe("Daily… Friday")
+    expect(truncateTitle("Daily planning for 日本", 16, true)).toBe("Daily… for 日本")
   })
 
   test("fuzzyScore prefers substrings and rejects non-matches", () => {

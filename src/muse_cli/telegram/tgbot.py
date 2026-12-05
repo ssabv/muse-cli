@@ -1047,17 +1047,23 @@ class Bot:
                                           reply_markup=markup)
             raise
 
-    def media_key(self, chat_id, session_id, seq, r, profile=None):
-        # By path, not seq: a live delta.presentation carries its stream's own
-        # counter, the history copy the chat seq; both must dedupe together.
-        # (seq, path) keying would send every file twice, once per view.)
-        return f"{profile or self.profile}|{chat_id}|{session_id or MAIN}|{r.get('path')}"
+    def media_key(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
+        # By path *within a turn*, not by seq: a live delta.presentation carries
+        # its stream's own counter while the history copy carries the chat seq,
+        # so both views of one file must dedupe together. The turn is part of
+        # the key because Muse reuses file names: rebuilding
+        # your_files/foo.zip in a later turn is a new file and must go out.
+        # (seq, path) alone would send every file twice, once per view.
+        turn = "t" + str(turn_seq if turn_seq is not None else 0)
+        return (f"{profile or self.profile}|{chat_id}|{session_id or MAIN}|{turn}|"
+                f"{r.get('path')}")
 
-    def media_sent(self, chat_id, session_id, seq, r, profile=None):
-        return self.media_key(chat_id, session_id, seq, r, profile) in self.state.get("sent_media", [])
+    def media_sent(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
+        return (self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
+                in self.state.get("sent_media", []))
 
-    def claim_media_failure_notice(self, chat_id, session_id, seq, r, profile=None):
-        key = self.media_key(chat_id, session_id, seq, r, profile)
+    def claim_media_failure_notice(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
+        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
         cutoff = self.clock() - SENT_LEDGER_RETENTION
         with self.lock:
             notices = self.state.setdefault("media_failures", {})
@@ -1070,17 +1076,18 @@ class Bot:
             self.save_state()
             return True
 
-    def clear_media_failure_notice(self, chat_id, session_id, seq, r, profile=None):
-        key = self.media_key(chat_id, session_id, seq, r, profile)
+    def clear_media_failure_notice(self, chat_id, session_id, seq, r, profile=None,
+                                  turn_seq=None):
+        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
         with self.lock:
             notices = self.state.setdefault("media_failures", {})
             if key in notices:
                 del notices[key]
                 self.save_state()
 
-    def claim_media(self, chat_id, session_id, seq, r, profile=None):
-        """True once per (chat, session, path): whoever claims it sends it."""
-        key = self.media_key(chat_id, session_id, seq, r, profile)
+    def claim_media(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
+        """True once per (chat, session, turn, path): whoever claims it sends it."""
+        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
         with self.lock:
             sent = self.state.setdefault("sent_media", [])
             if key in sent:
@@ -1090,16 +1097,16 @@ class Bot:
             self.save_state()
         return True
 
-    def release_media(self, chat_id, session_id, seq, r, profile=None):
+    def release_media(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
         """Undo a claim whose delivery failed, so another path can retry it.
 
         A claim is a reservation, not proof of delivery: keeping it after
         a failed download/send suppressed the file forever (the monitor
         and finish_turn both honour claims). Only the too-big path keeps
         its claim: that file can never be sent, and its notice says so."""
-        key = self.media_key(chat_id, session_id, seq, r, profile)
+        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
         with self.lock:
-            sent = self.state.get("sent_media", [])
+            sent = self.state.setdefault("sent_media", [])
             if key in sent:
                 sent.remove(key)
                 self.save_state()
@@ -1119,12 +1126,13 @@ class Bot:
         return data, time.monotonic() - t0
 
     def send_media(self, chat_id, session_id, seq, r, prefix="", fetched=None, claimed=False,
+                   turn_seq=None,
                    muse=None, profile=None):
         """Download one file Muse showed and send it (photo/video/audio/document),
-        full size, as Muse stored it. Each (chat, session, path) is sent once,
+        full size, as Muse stored it. Each (chat, session, turn, path) is sent once,
         whichever path (live turn, end of turn, background monitor) gets there
         first. FETCHED: a prefetch() future. A failure becomes a short notice."""
-        if not claimed and not self.claim_media(chat_id, session_id, seq, r, profile):
+        if not claimed and not self.claim_media(chat_id, session_id, seq, r, profile, turn_seq):
             return False
         name, label = media_name(r), media_label(r)
         caption = (prefix + label).strip() or None
@@ -1139,8 +1147,9 @@ class Bot:
             data, dl = got if got else self._timed_download(r, muse)
         except Exception as e:  # noqa: BLE001
             log.warning("media download failed seq=%s %s: %s", seq, name, str(e)[:200])
-            self.release_media(chat_id, session_id, seq, r, profile)
-            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile):
+            self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
+            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile,
+                                               turn_seq):
                 self.send(chat_id, f"📎 {esc(prefix)}无法下载 Muse 提供的 <b>{esc(what)}</b>"
                                    f"（{esc(type(e).__name__)}）。可用 /files 重试。")
             return True
@@ -1150,22 +1159,24 @@ class Bot:
         except (TypeError, ValueError):
             length_mismatch = True
         if length_mismatch:
-            self.release_media(chat_id, session_id, seq, r, profile)
-            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile):
+            self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
+            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile,
+                                               turn_seq):
                 self.send(chat_id, f"📎 {esc(prefix)}下载的 <b>{esc(what)}</b> 不完整："
                                    f"收到 {len(data)} 字节，预期 {esc(expected)} 字节。请重试或用 /files 下载。")
             return True
         t2 = time.monotonic()
         try:
             self.send_doc(chat_id, name, data, caption=caption, mime=r.get("mime"))
-            self.clear_media_failure_notice(chat_id, session_id, seq, r, profile)
+            self.clear_media_failure_notice(chat_id, session_id, seq, r, profile, turn_seq)
             log.info("media sent chat=%s seq=%s kind=%s bytes=%d download=%.2f wait=%.2f upload=%.2f",
                      chat_id, seq, file_kind(name, r.get("mime"), len(data)), len(data),
                      dl, t2 - t0, time.monotonic() - t2)
         except Exception as e:  # noqa: BLE001
             log.warning("media send failed seq=%s %s: %s", seq, name, str(e)[:200])
-            self.release_media(chat_id, session_id, seq, r, profile)
-            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile):
+            self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
+            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile,
+                                               turn_seq):
                 self.send(chat_id, f"📎 {esc(prefix)}无法将 <b>{esc(what)}</b> 发送到 Telegram"
                                    f"（{esc(str(e)[:150])}）。")
         return True
@@ -1181,7 +1192,8 @@ class Bot:
                 if path in turn.live_seen:
                     continue
                 turn.live_seen.add(path)
-            if not self.claim_media(turn.chat_id, turn.session_id, None, r, turn.profile):
+            if not self.claim_media(turn.chat_id, turn.session_id, None, r, turn.profile,
+                                    turn_seq=turn.user_seq):
                 continue
             turn.timing.mark("media_claimed")
             fut = self.prefetch(r, turn.muse)
@@ -1206,7 +1218,7 @@ class Bot:
             self.status_drop(chat_id, "⬆️")
             try:
                 self.send_media(chat_id, turn.session_id, seq, r, fetched=fut, claimed=True,
-                                muse=turn.muse, profile=turn.profile)
+                                muse=turn.muse, profile=turn.profile, turn_seq=turn.user_seq)
                 turn.timing.mark("media_sent")
             finally:
                 if not turn.finished:
@@ -1854,7 +1866,8 @@ class Bot:
                             delivered_seqs=self._turn_delivered_seqs(turn, replies, evs, upto))
             return
         media = [(q, r) for q, r in media_from_events(evs, turn.user_seq or 0)
-                 if not self.media_sent(chat_id, turn.session_id, q, r, turn.profile)]
+                 if not self.media_sent(chat_id, turn.session_id, q, r, turn.profile,
+                                        turn_seq=turn.user_seq)]
         if len(media) > MAX_FILES_PER_TURN:
             notes.append(f"📎 还有 {len(media) - MAX_FILES_PER_TURN} 个文件，可用 /files 查看。")
             media = media[:MAX_FILES_PER_TURN]
@@ -1889,7 +1902,8 @@ class Bot:
         stem = f"muse-reply-{turn.user_seq}"
         shown = media_from_events(evs, turn.user_seq or 0)
         unsent_media = [(q, resource) for q, resource in shown
-                        if not self.media_sent(chat_id, turn.session_id, q, resource, turn.profile)]
+                        if not self.media_sent(chat_id, turn.session_id, q, resource,
+                                               turn.profile, turn_seq=turn.user_seq)]
         if len(unsent_media) > MAX_FILES_PER_TURN:
             notes.append(f"📎 还有 {len(unsent_media) - MAX_FILES_PER_TURN} 个文件，可用 /files 查看。")
         late = unsent_media[:MAX_FILES_PER_TURN]
@@ -2133,7 +2147,8 @@ class Bot:
                     markup if last else None, reply_stem, seq)
                 continue
             q, r = seq, val
-            self.send_media(chat_id, turn.session_id, q, r, muse=turn.muse, profile=turn.profile)
+            self.send_media(chat_id, turn.session_id, q, r, muse=turn.muse,
+                            profile=turn.profile, turn_seq=turn.user_seq)
             if last and (tail or markup):
                 put(tail or "⬆️", markup)
 
@@ -2148,7 +2163,8 @@ class Bot:
         delivered = {int(reply["seq"]) for reply in replies if reply.get("seq") is not None}
         delivered.update(turn.live_matched)     # sent live, matched back in history
         for seq, resource in media_from_events(evs, turn.user_seq or 0, upto):
-            if self.media_sent(turn.chat_id, turn.session_id, seq, resource, turn.profile):
+            if self.media_sent(turn.chat_id, turn.session_id, seq, resource, turn.profile,
+                               turn_seq=turn.user_seq):
                 delivered.add(int(seq))
         return delivered
 
@@ -3227,6 +3243,15 @@ class Bot:
         media_by_seq = collections.defaultdict(list)
         for seq, resource in media:
             media_by_seq[seq].append(resource)
+        # Media claims are scoped to a turn (the user seq that opened it), the
+        # same key the live/finish paths use; without it a same-named file
+        # rebuilt in a later turn would be suppressed here forever.
+        user_seqs = sorted(e.get("seq") or 0 for e in evs
+                           if e.get("event_name") == "message.user")
+
+        def turn_of(seq):
+            earlier = [u for u in user_seqs if u < seq]
+            return earlier[-1] if earlier else seq
         for seq, _o, kind, val in items:
             for chat_id in targets:
                 if self.ledger_sent(session_id, seq, chat_id=chat_id):
@@ -3234,8 +3259,10 @@ class Bot:
                 here = self.chat_state(chat_id)["session_id"] == session_id
                 if kind == "media":
                     self.send_media(chat_id, session_id, seq, val,
-                                    prefix="" if here else f"Muse · {title}: ")
-                    if self.media_sent(chat_id, session_id, seq, val):
+                                    prefix="" if here else f"Muse · {title}: ",
+                                    turn_seq=turn_of(seq))
+                    if self.media_sent(chat_id, session_id, seq, val,
+                                       turn_seq=turn_of(seq)):
                         self.mark_ledger_sent(session_id, seq, chat_id=chat_id,
                                               chunk=f"media:{val.get('path')}", complete=False)
                     continue
@@ -3247,7 +3274,8 @@ class Bot:
                                       "seq": seq})
         for seq, resources in media_by_seq.items():
             for chat_id in targets:
-                if all(self.media_sent(chat_id, session_id, seq, resource)
+                if all(self.media_sent(chat_id, session_id, seq, resource,
+                                       turn_seq=turn_of(seq))
                        for resource in resources):
                     self.mark_ledger_sent(session_id, seq, chat_id=chat_id, complete=True)
 

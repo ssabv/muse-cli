@@ -571,15 +571,21 @@ class _InFlightClaim:
 
 
 class Bot:
-    def __init__(self, api, muse=None, home=None, sync=False, clock=time.time):
+    def __init__(self, api, muse=None, home=None, sync=False, clock=time.time,
+                 auth_notice_delay=60.0):
         self.api = api
         self.home = home or backend.config_dir()       # where telegram.json lives (fixed)
         self.conf = read_json(config_path(self.home))
         self.state = read_json(state_path(self.home))
         self.sync = sync                          # tests: run everything inline
         self.clock = clock
+        self.auth_notice_delay = auth_notice_delay
         self.edit_interval = EDIT_INTERVAL
         self.lock = threading.RLock()
+        self._auth_notice_timer = None
+        self._auth_notice_generation = 0
+        self._auth_notice_sending = None
+        self._auth_recovered_during_notice = False
         self.delivery_locks = {}   # chat_id -> lock; final replies serialize per chat
         self.muse = muse or Muse()
         self.muse.on_auth_error = self.auth_problem
@@ -1040,35 +1046,86 @@ class Bot:
     # -- notifications ----------------------------------------------------------
     def notify(self, text, markup=None, silent=False, html=True):
         if not self.owner:
-            return
+            return False
         try:
             self.send(self.owner, text, markup, html=html, silent=silent)
+            return True
         except Exception as e:  # noqa: BLE001
             log.warning("notify failed: %s", e)
+            return False
 
     def auth_problem(self, err):
         with self.lock:
-            if self.state.get("auth_broken"):
+            if (self.state.get("auth_broken") or self._auth_notice_timer is not None
+                    or self._auth_notice_sending is not None):
                 return
-            self.state["auth_broken"] = True
-            self.save_state()
-        log.warning("muse.ai auth failed: %s", err)
-        self.notify(
-            "🔑 <b>muse.ai 登录已过期</b>，当前配置为 <code>%s</code>，暂时无法连接 Muse。\n"
-            "请在装有 Chrome 的电脑上运行 <code>%s</code> 重新导出 Cookie，然后"
-            "在私聊中用 /login 更新，或将文件复制到服务器的 <code>%s</code>。"
-            "连接恢复后会通知你。" % (esc(self.profile), esc(backend.cli_cmd("auth export")),
-                                                    esc(backend.cookies_file())))
+            log.warning("muse.ai auth failed: %s", err)
+            self._auth_notice_generation += 1
+            generation = self._auth_notice_generation
+            if self.auth_notice_delay <= 0:
+                timer = None
+            else:
+                timer = threading.Timer(self.auth_notice_delay,
+                                        self._auth_notice_timer_fired, args=(generation,))
+                timer.daemon = True
+                self._auth_notice_timer = timer
+                timer.start()
+        if timer is None:
+            self._auth_notice_timer_fired(generation)
+
+    def _auth_notice_timer_fired(self, generation):
+        with self.lock:
+            if (generation != self._auth_notice_generation or self.state.get("auth_broken")
+                    or self._auth_notice_sending is not None):
+                return
+            self._auth_notice_timer = None
+            self._auth_notice_sending = generation
+            self._auth_recovered_during_notice = False
+            text = (
+                "🔑 <b>muse.ai 登录已过期</b>，当前配置为 <code>%s</code>，暂时无法连接 Muse。\n"
+                "请在装有 Chrome 的电脑上运行 <code>%s</code> 重新导出 Cookie，然后"
+                "在私聊中用 /login 更新，或将文件复制到服务器的 <code>%s</code>。"
+                "连接恢复后会通知你。" % (esc(self.profile), esc(backend.cli_cmd("auth export")),
+                                        esc(backend.cookies_file())))
+        sent = self.notify(text) is not False
+        recovery = False
+        with self.lock:
+            if self._auth_notice_sending != generation:
+                return
+            self._auth_notice_sending = None
+            recovered = self._auth_recovered_during_notice
+            self._auth_recovered_during_notice = False
+            if sent:
+                self.state["auth_broken"] = not recovered
+                self.save_state()
+                recovery = recovered
+        if recovery:
+            self.notify("✅ muse.ai 登录已恢复。", silent=True)
 
     def auth_ok(self):
-        if not self.state.get("auth_broken"):
-            return
         with self.lock:
+            if self._auth_notice_sending is not None:
+                self._auth_recovered_during_notice = True
+                return
+            timer = self._auth_notice_timer
+            if timer is not None:
+                self._auth_notice_generation += 1
+                self._auth_notice_timer = None
+                timer.cancel()
             if not self.state.get("auth_broken"):
                 return
             self.state["auth_broken"] = False
             self.save_state()
         self.notify("✅ muse.ai 登录已恢复。", silent=True)
+
+    def _cancel_auth_notice_locked(self):
+        self._auth_notice_generation += 1
+        timer = self._auth_notice_timer
+        self._auth_notice_timer = None
+        if timer is not None:
+            timer.cancel()
+        self._auth_notice_sending = None
+        self._auth_recovered_during_notice = False
 
     def muse_down(self, err, secs):
         """Muse unreachable for a while (not a blip): one notice until it is back."""
@@ -2580,6 +2637,7 @@ class Bot:
         preserve = any(getattr(t, "profile", None) == old_profile and
                        (not t.finished or t.delivering) for t in self.all_turns())
         with self.lock:
+            self._cancel_auth_notice_locked()
             self.login_request = None
             backend.activate_profile(name)
             self.state["profile"] = name

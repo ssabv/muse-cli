@@ -4,6 +4,7 @@ import io
 import json
 import os
 import stat
+import time
 import types
 
 import pytest
@@ -283,6 +284,16 @@ def press(env, label, user=OWNER):
     env.bot.handle_update({"update_id": next(_uid), "callback_query": {
         "id": "cq", "from": {"id": user}, "data": data,
         "message": {"message_id": 1, "chat": {"id": user, "type": "private"}}}})
+
+
+def _wait_until(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
 
 
 # -- security ---------------------------------------------------------------------------
@@ -1328,11 +1339,18 @@ def test_profile_switch(env):
     work = cli.profile_paths("work")
     os.makedirs(work["dir"], mode=0o700)
     open(work["cookies"], "w").write("hatch_sess=x")
+    from muse_cli.gateway import AuthError
+
+    env.bot.auth_notice_delay = 0.3
+    env.bot.auth_problem(AuthError("expired"))
     env.bot.handle_update(msg("/profile"))
     assert "✓ default（未登录）" in env.tg.buttons() and "work" in env.tg.buttons()
     press(env, "work")
     assert cli.PROFILE == "work" and env.bot.state["profile"] == "work"
     assert env.bot.chat_state(OWNER)["session_id"] is None
+    deadline = time.monotonic() + 0.35
+    assert _wait_until(lambda: time.monotonic() >= deadline)
+    assert not any("<b>muse.ai 登录已过期</b>" in t for t in env.tg.texts())
     # telegram.json stays in the profile it was set up in
     assert os.path.exists(tgbot.config_path(env.bot.home)) and env.bot.home != cli.CONFIG_DIR
     saved = json.load(open(tgbot.state_path(env.bot.home)))
@@ -1424,6 +1442,8 @@ def test_background_skips_busy_session(env):
 def test_auth_expiry_notified_once(env):
     from muse_cli.gateway import AuthError
 
+    env.bot.auth_notice_delay = 0
+
     def broken(cfg):
         raise AuthError("auth/check -> 401 (cookies expired? re-export)")
     env.bot.muse.connector = broken
@@ -1434,6 +1454,68 @@ def test_auth_expiry_notified_once(env):
     env.bot.muse.connector = env.s.connect
     env.bot.handle_update(msg("/unread"))
     assert any("登录已恢复" in t for t in env.tg.texts())
+
+
+def test_auth_blip_is_suppressed_after_debounce_window(env):
+    from muse_cli.gateway import AuthError
+
+    env.bot.auth_notice_delay = 0.08
+    env.bot.auth_problem(AuthError("expired"))
+    assert not env.bot.state.get("auth_broken")
+    env.bot.auth_ok()
+    deadline = time.monotonic() + 0.12
+    assert _wait_until(lambda: time.monotonic() >= deadline)
+    assert not env.bot.state.get("auth_broken")
+    assert not any("登录已过期" in t or "登录已恢复" in t for t in env.tg.texts())
+
+
+def test_persistent_auth_expiry_notifies_once_despite_repeated_errors(env):
+    from muse_cli.gateway import AuthError
+
+    env.bot.auth_notice_delay = 0.08
+    err = AuthError("expired")
+    env.bot.auth_problem(err)
+    assert not env.bot.state.get("auth_broken")
+    state_file = tgbot.state_path(env.bot.home)
+    assert not os.path.exists(state_file) or not json.load(open(state_file)).get("auth_broken")
+    env.bot.auth_problem(err)
+    assert _wait_until(lambda: sum("<b>muse.ai 登录已过期</b>" in t for t in env.tg.texts()) == 1
+                       and env.bot.state.get("auth_broken"))
+    env.bot.auth_problem(err)
+    assert sum("<b>muse.ai 登录已过期</b>" in t for t in env.tg.texts()) == 1
+    assert env.bot.state["auth_broken"]
+    assert json.load(open(tgbot.state_path(env.bot.home)))["auth_broken"]
+
+
+def test_auth_recovery_notice_requires_sent_expiry(env):
+    from muse_cli.gateway import AuthError
+
+    env.bot.auth_notice_delay = 0.08
+    env.bot.auth_ok()
+    assert not any("登录已恢复" in t for t in env.tg.texts())
+    env.bot.auth_problem(AuthError("expired"))
+    assert _wait_until(lambda: sum("<b>muse.ai 登录已过期</b>" in t for t in env.tg.texts()) == 1
+                       and env.bot.state.get("auth_broken"))
+    env.bot.auth_ok()
+    env.bot.auth_ok()
+    assert _wait_until(lambda: sum("登录已恢复" in t for t in env.tg.texts()) == 1)
+    assert sum("登录已恢复" in t for t in env.tg.texts()) == 1
+
+
+def test_auth_problem_after_recovery_starts_new_debounce_cycle(env):
+    from muse_cli.gateway import AuthError
+
+    env.bot.auth_notice_delay = 0.08
+    err = AuthError("expired")
+    env.bot.auth_problem(err)
+    assert _wait_until(lambda: sum("<b>muse.ai 登录已过期</b>" in t for t in env.tg.texts()) == 1
+                       and env.bot.state.get("auth_broken"))
+    env.bot.auth_ok()
+    assert _wait_until(lambda: not env.bot.state.get("auth_broken"))
+    env.bot.auth_problem(err)
+    assert _wait_until(lambda: sum("<b>muse.ai 登录已过期</b>" in t for t in env.tg.texts()) == 2
+                       and env.bot.state.get("auth_broken"))
+    assert env.bot.state["auth_broken"]
 
 
 def test_turn_auth_error_shows_login_expired(env):

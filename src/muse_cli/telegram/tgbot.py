@@ -654,6 +654,7 @@ class Bot:
         self.turns = {}            # chat_id -> Turn
         self.statuses = {}         # chat_id -> {"id": msg_id, "text": shown, "turn": Turn}
         self.last_user_seq = {}    # chat_id -> seq of the newest message sent to Muse
+        self.user_seqs = {}        # session_id -> [seq of every user message, sorted]
         self.inflight_turns = []   # all turns, including interjections in the same chat
         self.turn_threads = set()
         self.profile_muses = {}
@@ -1047,6 +1048,34 @@ class Bot:
                                           reply_markup=markup)
             raise
 
+    def remember_user_seq(self, session_id, seq):
+        """Track the user messages that opened turns, so a file can be attached
+        to the turn it belongs to however many turns are running."""
+        if seq is None:
+            return
+        with self.lock:
+            seqs = self.user_seqs.setdefault(session_id or MAIN, [])
+            if seq not in seqs:
+                seqs.append(int(seq))
+                seqs.sort()
+                del seqs[:-200]
+
+    def media_turn_of(self, session_id, seq, fallback=None):
+        """The user message a file belongs to: the newest one before its seq.
+
+        Three turns running at once all see the same file at turn end; keying
+        the claim on the turn's own user_seq gave each of them its own key and
+        the file went out three times."""
+        with self.lock:
+            seqs = list(self.user_seqs.get(session_id or MAIN) or [])
+        if seq is not None:
+            earlier = [u for u in seqs if u < seq]
+            if earlier:
+                return earlier[-1]
+        if fallback is not None:
+            return fallback
+        return seq if seq is not None else 0
+
     def media_key(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
         # By path *within a turn*, not by seq: a live delta.presentation carries
         # its stream's own counter while the history copy carries the chat seq,
@@ -1192,8 +1221,10 @@ class Bot:
                 if path in turn.live_seen:
                     continue
                 turn.live_seen.add(path)
+            event_seq = _payload(ev).get("chat_event_seq")
             if not self.claim_media(turn.chat_id, turn.session_id, None, r, turn.profile,
-                                    turn_seq=turn.user_seq):
+                                    turn_seq=self.media_turn_of(turn.session_id, event_seq,
+                                                                turn.user_seq)):
                 continue
             turn.timing.mark("media_claimed")
             fut = self.prefetch(r, turn.muse)
@@ -1218,7 +1249,9 @@ class Bot:
             self.status_drop(chat_id, "⬆️")
             try:
                 self.send_media(chat_id, turn.session_id, seq, r, fetched=fut, claimed=True,
-                                muse=turn.muse, profile=turn.profile, turn_seq=turn.user_seq)
+                                muse=turn.muse, profile=turn.profile,
+                                turn_seq=self.media_turn_of(turn.session_id, seq,
+                                                            turn.user_seq))
                 turn.timing.mark("media_sent")
             finally:
                 if not turn.finished:
@@ -1634,6 +1667,7 @@ class Bot:
                     return
                 turn.user_seq = user_seq
                 self.last_user_seq[chat_id] = user_seq
+                self.remember_user_seq(turn.session_id, user_seq)
                 turn.dirty = True
                 turn.maybe_edit(force=True)
                 if not self.sync:
@@ -1668,6 +1702,7 @@ class Bot:
         turn.muse = self.turn_muse(profile, cfg)
         turn.auto_approve = self.auto_approve_for(cfg)
         turn.user_seq = after_seq
+        self.remember_user_seq(turn.session_id, after_seq)
         self.register_turn(turn)
         log.info("turn resume chat=%s session=%s after_seq=%s", chat_id, session_id or MAIN, after_seq)
         try:
@@ -1865,9 +1900,10 @@ class Bot:
             self.after_turn(turn, evs, upto=upto,
                             delivered_seqs=self._turn_delivered_seqs(turn, replies, evs, upto))
             return
+        owner = lambda q: self.media_turn_of(turn.session_id, q, turn.user_seq)
         media = [(q, r) for q, r in media_from_events(evs, turn.user_seq or 0)
                  if not self.media_sent(chat_id, turn.session_id, q, r, turn.profile,
-                                        turn_seq=turn.user_seq)]
+                                        turn_seq=owner(q))]
         if len(media) > MAX_FILES_PER_TURN:
             notes.append(f"📎 还有 {len(media) - MAX_FILES_PER_TURN} 个文件，可用 /files 查看。")
             media = media[:MAX_FILES_PER_TURN]
@@ -1903,7 +1939,9 @@ class Bot:
         shown = media_from_events(evs, turn.user_seq or 0)
         unsent_media = [(q, resource) for q, resource in shown
                         if not self.media_sent(chat_id, turn.session_id, q, resource,
-                                               turn.profile, turn_seq=turn.user_seq)]
+                                               turn.profile,
+                                               turn_seq=self.media_turn_of(turn.session_id, q,
+                                                                           turn.user_seq))]
         if len(unsent_media) > MAX_FILES_PER_TURN:
             notes.append(f"📎 还有 {len(unsent_media) - MAX_FILES_PER_TURN} 个文件，可用 /files 查看。")
         late = unsent_media[:MAX_FILES_PER_TURN]
@@ -2148,7 +2186,8 @@ class Bot:
                 continue
             q, r = seq, val
             self.send_media(chat_id, turn.session_id, q, r, muse=turn.muse,
-                            profile=turn.profile, turn_seq=turn.user_seq)
+                            profile=turn.profile,
+                            turn_seq=self.media_turn_of(turn.session_id, q, turn.user_seq))
             if last and (tail or markup):
                 put(tail or "⬆️", markup)
 
@@ -2164,7 +2203,8 @@ class Bot:
         delivered.update(turn.live_matched)     # sent live, matched back in history
         for seq, resource in media_from_events(evs, turn.user_seq or 0, upto):
             if self.media_sent(turn.chat_id, turn.session_id, seq, resource, turn.profile,
-                               turn_seq=turn.user_seq):
+                               turn_seq=self.media_turn_of(turn.session_id, seq,
+                                                           turn.user_seq)):
                 delivered.add(int(seq))
         return delivered
 

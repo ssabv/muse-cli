@@ -51,3 +51,31 @@ def test_a_released_claim_is_retryable_within_its_turn(bot):
     bot.release_media(OWNER, None, 8404, ZIP, turn_seq=8329)
     assert bot.claim_media(OWNER, None, 8404, ZIP, turn_seq=8329) is True
     assert bot.claim_media(OWNER, None, 8404, ZIP, turn_seq=8463) is True   # other turn untouched
+
+
+def test_three_concurrent_turns_send_the_file_once(bot):
+    """The 3-file bug: three turns saw seq 8517 at turn end and each sent it,
+    because the claim was keyed on the turn that noticed it."""
+    r = {"path": "sandbox://workspace/your_files/123pan-strm-ttd-fixed.zip",
+         "kind": "document", "name": "x.zip", "byte_len": 232244}
+    for seq in (8500, 8503, 8506):
+        bot.remember_user_seq(None, seq)
+    assert bot.media_turn_of(None, 8517) == 8506          # one owner for the file
+
+    claims = [bot.claim_media(OWNER, None, 8517, r, turn_seq=bot.media_turn_of(None, 8517))
+              for _ in range(3)]
+    assert claims == [True, False, False]
+
+
+def test_a_file_before_any_user_seq_falls_back_to_itself(bot):
+    assert bot.media_turn_of(None, 12) == 12
+    assert bot.media_turn_of(None, 12, fallback=99) == 99
+
+
+def test_the_owner_turn_moves_when_the_user_speaks_again(bot):
+    r = {"path": "sandbox://workspace/your_files/build.zip", "kind": "document",
+         "name": "build.zip", "byte_len": 10}
+    bot.remember_user_seq(None, 100)
+    bot.remember_user_seq(None, 200)
+    assert bot.claim_media(OWNER, None, 150, r, turn_seq=bot.media_turn_of(None, 150)) is True
+    assert bot.claim_media(OWNER, None, 250, r, turn_seq=bot.media_turn_of(None, 250)) is True

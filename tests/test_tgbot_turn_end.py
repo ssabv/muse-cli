@@ -266,6 +266,241 @@ def test_after_turn_watermark_capped_to_delivered(env):
     assert env.bot.watermark(None) == 101
 
 
+def test_finish_turn_sends_each_reply_and_puts_question_note_last(env, caplog):
+    bot = env.bot
+    turn = _turn(bot)
+    turn.user_seq = 100
+    turn.msg_id = 500
+    bot.turn_history = lambda _turn: []
+    replies = [
+        {"seq": 101, "text": " \n  "},
+        {"seq": 102, "text": "first reply"},
+        {"seq": 103, "text": "last reply"},
+    ]
+
+    with caplog.at_level("INFO", logger="muse_cli.telegram"):
+        bot.finish_turn(turn, {"outcome": "needs_input", "replies": replies})
+
+    edits = env.tg.sent("editMessageText")
+    sends = env.tg.sent("sendMessage")
+    assert [p["text"] for p in edits] == ["first reply"]
+    assert not edits[-1].get("reply_markup")
+    assert len(sends) == 1
+    assert sends[0]["text"].startswith("last reply\n\n❓")
+    assert sends[0].get("reply_markup", {}).get("inline_keyboard")
+    assert "first reply" not in sends[0]["text"]
+    assert not any(" \n  " in p["text"] for p in edits + sends)
+    delivery_log = next(line for line in caplog.messages if "deliver replies" in line)
+    assert "chat=1001" in delivery_log and "seqs=[102, 103]" in delivery_log
+    assert "lengths=[11, 10]" in delivery_log
+    assert "first reply" not in delivery_log and "last reply" not in delivery_log
+
+
+def test_extra_reply_documents_get_unique_stems(env, monkeypatch):
+    bot = env.bot
+    turn = _turn(bot)
+    turn.user_seq = 100
+    turn.msg_id = 500
+    bot.turn_history = lambda _turn: []
+    names = []
+    monkeypatch.setattr(tgbot, "needs_document", lambda _text: True)
+    monkeypatch.setattr(bot, "send_doc_or_text",
+                        lambda _chat, name, _text, **_kw: names.append(name))
+
+    bot.finish_turn(turn, {"outcome": "done", "replies": [
+        {"seq": 101, "text": "first"}, {"seq": 102, "text": "second"},
+    ]})
+
+    assert names == ["muse-reply-100.txt", "muse-reply-100-extra-1.txt"]
+
+
+def test_deliver_interleaved_keeps_adjacent_replies_separate_and_media_order(env, monkeypatch):
+    bot = env.bot
+    turn = _turn(bot)
+    turn.msg_id = 500
+    media = {"path": "late.png", "byte_len": 1, "mime": "image/png"}
+    markup = {"inline_keyboard": [[{"text": "answer", "callback_data": "a"}]]}
+    events = []
+    deliver_reply = bot.deliver_reply
+    send_md = bot.send_md
+
+    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply"):
+        events.append(("reply", msg_id, text, markup))
+        return deliver_reply(chat_id, msg_id, text, markup, stem)
+
+    def record_send(chat_id, text, markup=None, **kwargs):
+        events.append(("reply", None, text, markup))
+        return send_md(chat_id, text, markup, **kwargs)
+
+    monkeypatch.setattr(bot, "deliver_reply", record_reply)
+    monkeypatch.setattr(bot, "send_md", record_send)
+    monkeypatch.setattr(bot, "send_media", lambda _chat, _sid, seq, _r, **_kw:
+                        events.append(("media", seq)))
+    bot.deliver_interleaved(
+        turn,
+        [{"seq": 100, "text": " \n "}, {"seq": 101, "text": "first"},
+         {"seq": 102, "text": "second"},
+         {"seq": 104, "text": "third"}],
+        [(103, media)], ["status note"], markup, "muse-reply-100")
+
+    assert [(e[0], e[1]) for e in events] == [
+        ("reply", 500), ("reply", None), ("media", 103), ("reply", None)]
+    assert [e[2] for e in events if e[0] == "reply"] == [
+        "first", "second", "third\n\nstatus note"]
+    assert events[0][3] is None and events[1][3] is None
+    assert events[-1][3] == markup
+
+
+def test_finish_split_splits_group_and_orders_late_media(env, monkeypatch):
+    bot = env.bot
+    turn = _turn(bot)
+    turn.user_seq = 100
+    turn.live_order = ["sandbox://live.png"]
+    turn.bubbles = [501]
+    turn.msg_id = 502
+    live = {"path": "sandbox://live.png", "byte_len": 1, "mime": "image/png"}
+    late = {"path": "sandbox://late.png", "byte_len": 1, "mime": "image/png"}
+    evs = [
+        {"seq": 103, "event_name": "delta.presentation", "payload": {"resources": [live]}},
+        {"seq": 102, "event_name": "delta.presentation", "payload": {"resources": [late]}},
+    ]
+    events = []
+    deliver_reply = bot.deliver_reply
+    send_md = bot.send_md
+
+    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply"):
+        events.append(("reply", msg_id, text))
+        bot.send_md = send_md   # deliver_reply(None) sends via send_md; count once
+        try:
+            return deliver_reply(chat_id, msg_id, text, markup, stem)
+        finally:
+            bot.send_md = record_send
+
+    def record_send(chat_id, text, markup=None, **kwargs):
+        events.append(("reply", None, text))
+        return send_md(chat_id, text, markup, **kwargs)
+
+    monkeypatch.setattr(bot, "deliver_reply", record_reply)
+    monkeypatch.setattr(bot, "send_md", record_send)
+    monkeypatch.setattr(bot, "send_media", lambda _chat, _sid, seq, _r, **_kw:
+                        events.append(("media", seq)))
+    bot.finish_split(turn, {"replies": [
+        {"seq": 101, "text": "group first"}, {"seq": 103, "text": "group extra"},
+        {"seq": 105, "text": "after late media"},
+    ]}, evs, [], None)
+
+    assert events == [
+        ("reply", 501, "group first"), ("media", 102),
+        ("reply", None, "group extra"), ("reply", 502, "after late media"),
+    ]
+
+
+def test_finish_split_carries_replies_past_missing_bubble(env, monkeypatch):
+    bot = env.bot
+    turn = _turn(bot)
+    turn.user_seq = 100
+    turn.live_order = ["sandbox://live-1.png", "sandbox://live-2.png"]
+    turn.bubbles = [None, 503]
+    turn.msg_id = 504
+    resources = [
+        {"path": "sandbox://live-1.png", "byte_len": 1, "mime": "image/png"},
+        {"path": "sandbox://live-2.png", "byte_len": 1, "mime": "image/png"},
+    ]
+    evs = [{"seq": seq, "event_name": "delta.presentation", "payload": {"resources": [r]}}
+           for seq, r in zip((102, 104), resources)]
+    events = []
+    deliver_reply = bot.deliver_reply
+    send_md = bot.send_md
+
+    def record_reply(chat_id, msg_id, text, markup=None, stem="muse-reply"):
+        events.append((msg_id, text))
+        bot.send_md = send_md   # deliver_reply(None) sends via send_md; count once
+        try:
+            return deliver_reply(chat_id, msg_id, text, markup, stem)
+        finally:
+            bot.send_md = record_send
+
+    def record_send(chat_id, text, markup=None, **kwargs):
+        events.append((None, text))
+        return send_md(chat_id, text, markup, **kwargs)
+
+    monkeypatch.setattr(bot, "deliver_reply", record_reply)
+    monkeypatch.setattr(bot, "send_md", record_send)
+    bot.finish_split(turn, {"replies": [
+        {"seq": 101, "text": "carried first"}, {"seq": 103, "text": "carried extra"},
+    ]}, evs, [], None)
+
+    assert events == [(503, "carried first"), (None, "carried extra")]
+
+
+def test_finish_turn_delivery_lock_is_per_chat(env, monkeypatch):
+    bot = env.bot
+    first = _turn(bot)
+    same_chat = _turn(bot)
+    other_chat = tgbot.Turn(bot, OWNER + 1, None, "Other")
+    first_started = threading.Event()
+    release_first = threading.Event()
+    same_started = threading.Event()
+    other_finished = threading.Event()
+    same_finished = threading.Event()
+
+    def deliver(turn, _res):
+        if turn is first:
+            first_started.set()
+            assert release_first.wait(2)
+        elif turn is same_chat:
+            same_finished.set()
+        else:
+            other_finished.set()
+
+    monkeypatch.setattr(bot, "_finish_turn", deliver)
+    first_thread = threading.Thread(target=bot.finish_turn, args=(first, {}))
+    first_thread.start()
+    try:
+        assert first_started.wait(1)
+
+        def finish_same_chat():
+            same_started.set()
+            bot.finish_turn(same_chat, {})
+
+        same_thread = threading.Thread(target=finish_same_chat)
+        same_thread.start()
+        assert same_started.wait(1)
+        other_thread = threading.Thread(target=bot.finish_turn, args=(other_chat, {}))
+        other_thread.start()
+        assert other_finished.wait(1)
+        assert not same_finished.wait(0.05)
+        release_first.set()
+        assert same_finished.wait(1)
+        for thread in (same_thread, other_thread):
+            thread.join(1)
+            assert not thread.is_alive()
+    finally:
+        release_first.set()
+        first_thread.join(1)
+        assert not first_thread.is_alive()
+
+
+def test_finish_turn_delivery_failure_does_not_advance_watermark(env, monkeypatch):
+    bot = env.bot
+    turn = _turn(bot)
+    turn.user_seq = 100
+    turn.msg_id = 500
+    bot.turn_history = lambda _turn: []
+    bot.set_watermark(None, 100)
+
+    def fail_delivery(*_args, **_kwargs):
+        raise TelegramError("sendMessage", 500, "boom")
+
+    monkeypatch.setattr(bot, "deliver_reply", fail_delivery)
+    with pytest.raises(TelegramError):
+        bot.finish_turn(turn, {"outcome": "done", "replies": [
+            {"seq": 101, "text": "reply"},
+        ]})
+
+    assert bot.watermark(None) == 100
+
+
 def test_tgapi_pool_post_is_bounded(monkeypatch):
     """A hung Bot API worker thread cannot hang the caller forever:
     _post returns (TimeoutError) within its HTTP timeout + grace."""

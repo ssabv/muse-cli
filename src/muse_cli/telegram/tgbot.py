@@ -154,6 +154,15 @@ _OPT_RE = re.compile(r"^\s*(?:\(?\d{1,2}[.)]|\(?[A-Ha-h][.)]|[-•*])\s+(.{1,80}
 GENERIC_ANSWERS = [("👍 是", "是"), ("👎 否", "否"), ("▶️ 继续", "继续")]
 
 
+def _delivery_replies(replies):
+    result = []
+    for reply in replies or []:
+        text = str(reply.get("text") or "").strip()
+        if text:
+            result.append({**reply, "text": text})
+    return result
+
+
 def question_options(res):
     """Buttons for a turn that ended asking something: widget options first,
     then a short numbered/bulleted list at the end of the reply, else generic."""
@@ -161,7 +170,7 @@ def question_options(res):
         opts = [o for o in (w.get("options") or []) if option_label(o)]
         if opts:
             return [(option_label(o), option_value(o)) for o in opts[:10]]
-    replies = res.get("replies") or []
+    replies = _delivery_replies(res.get("replies"))
     text = replies[-1]["text"] if replies else ""
     tail = [ln for ln in text.splitlines() if ln.strip()][-12:]
     found = []
@@ -571,6 +580,7 @@ class Bot:
         self.clock = clock
         self.edit_interval = EDIT_INTERVAL
         self.lock = threading.RLock()
+        self.delivery_locks = {}   # chat_id -> lock; final replies serialize per chat
         self.muse = muse or Muse()
         self.muse.on_auth_error = self.auth_problem
         self.muse.on_auth_ok = self.auth_ok
@@ -1479,16 +1489,21 @@ class Bot:
 
     def finish_turn(self, turn, res):
         """Deliver a finished turn; session_busy stays true throughout."""
-        turn.delivering = True
+        with self.lock:
+            delivery_lock = self.delivery_locks.setdefault(turn.chat_id, threading.Lock())
+        turn.delivering = True   # busy while queued on the lock too, not just sending
         try:
-            self._finish_turn(turn, res)
+            with delivery_lock:
+                self._finish_turn(turn, res)
         finally:
             turn.delivering = False
 
     def _finish_turn(self, turn, res):
         chat_id = turn.chat_id
         outcome = res.get("outcome")
-        text = "\n\n".join(r["text"] for r in res.get("replies") or [] if r.get("text")).strip()
+        replies = _delivery_replies(res.get("replies"))
+        log.info("deliver replies chat=%s seqs=%s lengths=%s", chat_id,
+                 [r.get("seq") for r in replies], [len(r["text"]) for r in replies])
         notes = []
         for entry in list(self.auto_log):
             t, aid, title = entry[0], entry[1], entry[2]
@@ -1547,54 +1562,76 @@ class Bot:
             media = media[:MAX_FILES_PER_TURN]
         stem = f"muse-reply-{turn.user_seq}"
         if not media:
-            body = text or ("（没有回复正文）" if outcome in ("done", "needs_input") else "")
-            full = (body + ("\n\n" if body and notes else "") + "\n".join(notes)).strip() or "（已完成）"
-            self.deliver_reply(chat_id, turn.msg_id, full, markup, stem=stem)
+            if replies:
+                for i, reply in enumerate(replies):
+                    last = i == len(replies) - 1
+                    body = reply["text"]
+                    if last and notes:
+                        body = (body + "\n\n" + "\n".join(notes)).strip()
+                    reply_stem = stem if i == 0 else f"{stem}-extra-{i}"
+                    self.deliver_reply(chat_id, turn.msg_id if i == 0 else None, body,
+                                       markup if last else None, stem=reply_stem)
+            else:
+                body = "（没有回复正文）" if outcome in ("done", "needs_input") else ""
+                full = (body + ("\n\n" if body and notes else "") + "\n".join(notes)).strip() or "（已完成）"
+                self.deliver_reply(chat_id, turn.msg_id, full, markup, stem=stem)
         else:
-            self.deliver_interleaved(turn, res.get("replies") or [], media, notes, markup, stem)
+            self.deliver_interleaved(turn, replies, media, notes, markup, stem)
         turn.timing.mark("final_edit")
         self.after_turn(turn, evs, upto=upto)
 
     def finish_split(self, turn, res, evs, notes, markup):
-        """Final text when files already went out mid-turn: each reply goes in
-        the bubble between the files it sits between (Muse's seq order). Files
-        not sent live (e.g. shown while the connection was down) and the text
-        after the last live file follow in order in the open bubble and below
-        it; notes and buttons go last; empty bubbles are removed."""
+        """Finish the turn around its live-file bubbles, keeping late files and
+        replies in seq order within each group; notes and buttons go last."""
         chat_id = turn.chat_id
         stem = f"muse-reply-{turn.user_seq}"
         live = {p: i for i, p in enumerate(turn.live_order)}
         shown = media_from_events(evs, turn.user_seq or 0)
-        items = sorted([(r.get("seq") or 0, 0, "text", r) for r in res.get("replies") or []
-                        if r.get("text")]
+        replies = _delivery_replies(res.get("replies"))
+        items = sorted([(r.get("seq") or 0, 0, "text", r) for r in replies]
                        + [(q, 1, "media", r) for q, r in shown], key=lambda x: (x[0], x[1]))
         groups = [[] for _ in range(len(turn.live_order) + 1)]
-        g, late = 0, []
+        g, late_count = 0, 0
         for q, _o, kind, val in items:
             if kind == "text":
-                groups[g].append(val)
+                groups[g].append((q, kind, val))
             elif val["path"] in live:
                 g = max(g, live[val["path"]] + 1)
             elif not self.media_sent(chat_id, turn.session_id, q, val, turn.profile):
-                late.append((q, val))
-        late = late[:MAX_FILES_PER_TURN]
+                if late_count < MAX_FILES_PER_TURN:
+                    groups[g].append((q, kind, val))
+                late_count += 1
         ids = list(turn.bubbles) + [turn.msg_id]
         carry = []
-        for bid, replies in zip(ids[:-1], groups[:-1]):
-            replies = carry + replies
+        reply_count = 0
+        for bid, group_items in zip(ids[:-1], groups[:-1]):
+            group_items = carry + group_items
             carry = []
             if bid is None:
-                carry = replies    # its bubble is gone (the file came first): move on
+                carry = group_items    # its bubble is gone (the file came first): move on
                 continue
-            body = "\n\n".join(r["text"] for r in replies).strip()
-            if not body:
+            if not any(kind == "text" for _q, kind, _val in group_items):
                 self.drop_status_bubble(chat_id, bid, "⬆️")
-            elif turn.bubble_text.get(bid) != body:
-                self.deliver_reply(chat_id, bid, body, stem=stem)
-        replies = carry + groups[-1]
+            first_reply = True
+            for q, kind, reply in group_items:
+                if kind == "media":
+                    self.send_media(chat_id, turn.session_id, q, reply,
+                                    muse=turn.muse, profile=turn.profile)
+                    continue
+                reply_count += 1
+                reply_stem = stem if reply_count == 1 else f"{stem}-extra-{reply_count - 1}"
+                if first_reply and turn.bubble_text.get(bid) != reply["text"]:
+                    self.deliver_reply(chat_id, bid, reply["text"], stem=reply_stem)
+                elif not first_reply:
+                    self.deliver_reply(chat_id, None, reply["text"], stem=reply_stem)
+                first_reply = False
+        final_items = carry + groups[-1]
+        replies = [val for _q, kind, val in final_items if kind == "text"]
+        late = [(q, val) for q, kind, val in final_items if kind == "media"]
         turn.msg_id = ids[-1]
         if replies or late:
-            self.deliver_interleaved(turn, replies, late, notes, markup, stem)
+            self.deliver_interleaved(turn, replies, late, notes, markup, stem,
+                                     reply_offset=reply_count)
             return
         tail = "\n".join(notes) or ("⬆️" if markup else "")
         if not tail:
@@ -1620,36 +1657,38 @@ class Bot:
             log.debug("turn history: %s", e)
             return []
 
-    def deliver_interleaved(self, turn, replies, media, notes, markup, stem):
+    def deliver_interleaved(self, turn, replies, media, notes, markup, stem, reply_offset=0):
         """Text replies and media in Muse's order: text before an image goes in
         the streamed message, the image follows, later text after it."""
         chat_id = turn.chat_id
-        items = sorted([(r.get("seq") or 0, 0, "text", r["text"]) for r in replies if r.get("text")]
+        replies = _delivery_replies(replies)
+        items = sorted([(r.get("seq") or 0, 0, "text", r["text"]) for r in replies]
                        + [(q, 1, "media", r) for q, r in media], key=lambda x: (x[0], x[1]))
         segs = []
         for _q, _o, kind, val in items:
-            if kind == "text" and segs and segs[-1][0] == "text":
-                segs[-1] = ("text", segs[-1][1] + "\n\n" + val)
-            else:
-                segs.append((kind, val if kind == "text" else (_q, val)))
+            segs.append((kind, val if kind == "text" else (_q, val)))
         tail = "\n".join(notes)
         first = [True]
 
-        def put(t, mk=None):
+        def put(t, mk=None, reply_stem=stem):
             bubble = first[0] and turn.msg_id is not None
             first[0] = False
             if bubble:
-                self.deliver_reply(chat_id, turn.msg_id, t, mk, stem=stem)
+                self.deliver_reply(chat_id, turn.msg_id, t, mk, stem=reply_stem)
             elif needs_document(t):
-                self.send_doc_or_text(chat_id, doc_name(stem, t), t,
+                self.send_doc_or_text(chat_id, doc_name(reply_stem, t), t,
                                       caption="Muse 的完整回复", markup=mk)
             else:
                 self.send_md(chat_id, t, mk)
 
+        reply_count = reply_offset
         for i, (kind, val) in enumerate(segs):
             last = i == len(segs) - 1
             if kind == "text":
-                put((val + ("\n\n" + tail if last and tail else "")).strip(), markup if last else None)
+                reply_count += 1
+                reply_stem = stem if reply_count == 1 else f"{stem}-extra-{reply_count - 1}"
+                put((val + ("\n\n" + tail if last and tail else "")).strip(),
+                    markup if last else None, reply_stem)
                 continue
             q, r = val
             if first[0]:        # media first: drop the pure status bubble

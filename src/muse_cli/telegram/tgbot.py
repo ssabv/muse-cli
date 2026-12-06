@@ -683,6 +683,7 @@ class Bot:
         self.background_sweep_interval = BACKGROUND_SWEEP
         self._sweep_stop = threading.Event()
         self._sweep_thread = None
+        self._background_locks = {}  # session_id -> lock serializing background checks
         self._writing_seen = {}    # (session, seq) -> (text, first_seen clock)
         self.watch_buf = []
         self.watch_last = 0.0
@@ -3284,6 +3285,16 @@ class Bot:
             self.monitors.clear()
 
     def check_background(self, session_id, limit=15):
+        """Serialize Monitor/sweep checks per session.
+
+        Both paths can run at once; without this lock they can both see a
+        reply as absent from the ledger and deliver it twice."""
+        with self.lock:
+            lock = self._background_locks.setdefault(session_id, threading.RLock())
+        with lock:
+            return self._check_background_locked(session_id, limit)
+
+    def _check_background_locked(self, session_id, limit=15):
         """Forward complete assistant messages absent from the delivery ledger."""
         from ..wait import clean_text
         self.prune_ledger()

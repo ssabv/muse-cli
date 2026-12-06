@@ -878,3 +878,41 @@ def test_monitor_idle_recheck_without_events(env, monkeypatch):
     m.last_check = time.monotonic() - tgbot.MONITOR_RECHECK - 1
     assert m.tick() is False
     assert calls == [(None, 60)]
+
+
+def test_background_sweep_all_sessions_skips_busy(env, monkeypatch):
+    """Independent sweep: every session, limit 120, busy ones skipped."""
+    env.bot.set_chat(OWNER, "s1", "分支")
+    calls = []
+    monkeypatch.setattr(env.bot, "check_background",
+                        lambda sid, limit=15: calls.append((sid, limit)))
+    monkeypatch.setattr(env.bot, "session_busy", lambda sid: sid == "s1")
+    env.bot.sweep_background_once()
+    assert calls == [(None, 120)]
+
+
+def test_background_sweep_backfills_between_turns(env):
+    """A reply appearing after its turn ended is sent by the sweep, once."""
+    env.bot.seed_ledger(None, 100)
+    history = [ev(101, "message.assistant", "between turns", status="completed")]
+    env.bot.muse.history = lambda *_a, **_k: list(history)
+    env.bot.sweep_background_once()
+    env.bot.sweep_background_once()
+    assert sum("between turns" in (t or "") for t in env.tg.texts()) == 1
+
+
+def test_background_sweeper_timer_runs_without_events(env, monkeypatch):
+    calls = []
+    monkeypatch.setattr(env.bot, "sweep_background_once",
+                        lambda: calls.append(1))
+    env.bot.background_sweep_interval = 0.01
+    stop = threading.Event()
+    thread = threading.Thread(target=env.bot._background_sweep_loop,
+                              args=(stop,), daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 2
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    thread.join(2)
+    assert calls

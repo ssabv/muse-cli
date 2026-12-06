@@ -64,6 +64,8 @@ MONITOR_WATCHDOG = 60         # a monitor with no scoped progress this long resu
 MONITOR_IDLE = 60             # monitor subscribe: no record this long ends the stream
 MONITOR_OVERALL = 300         # monitor subscribe: hard cap, then resubscribe
 MONITOR_RECHECK = 30          # idle history recheck: catches status flips after turn end
+BACKGROUND_SWEEP = 45         # independent timer: catches replies between turns
+BACKGROUND_SWEEP_LIMIT = 120  # history depth for the independent sweep
 STATUS_GRACE = 30             # text unchanged this long without completed status still delivers
 MEDIA_WAIT_TOTAL = 300        # shared budget for all of one turn's live-media jobs
 MEDIA_FETCH_WAIT = 120        # bound on waiting for one prefetched media download
@@ -678,6 +680,9 @@ class Bot:
         self.warned_no_forever = set()  # approval ids already warned about (warning only)
         self.auto_log = []         # (time, approval_id, title, decision, kind, scope) auto-approved
         self.monitors = {}
+        self.background_sweep_interval = BACKGROUND_SWEEP
+        self._sweep_stop = threading.Event()
+        self._sweep_thread = None
         self._writing_seen = {}    # (session, seq) -> (text, first_seen clock)
         self.watch_buf = []
         self.watch_last = 0.0
@@ -3236,8 +3241,43 @@ class Bot:
                     m = Monitor(self, sid)
                     self.monitors[sid] = m
                     m.start()
+        self.ensure_background_sweeper()
+
+    def ensure_background_sweeper(self):
+        """Start the turn/stream-independent background reply sweep."""
+        if self.sync or self.stopping:
+            return
+        with self.lock:
+            if self._sweep_thread is not None and self._sweep_thread.is_alive():
+                return
+            self._sweep_stop = threading.Event()
+            self._sweep_thread = threading.Thread(
+                target=self._background_sweep_loop, args=(self._sweep_stop,),
+                daemon=True, name="tg-background-sweep")
+            self._sweep_thread.start()
+
+    def _background_sweep_loop(self, stop_ev):
+        while not stop_ev.wait(self.background_sweep_interval):
+            self.sweep_background_once()
+
+    def sweep_background_once(self):
+        """Backfill ledger-missing replies in every monitored session.
+
+        Independent of turns and subscribe-stream events: a reply that
+        appears between turns is picked up on the next sweep. Sessions
+        with a running/delivering turn are left to that turn."""
+        for sid in self.monitored_sessions():
+            if self.session_busy(sid):
+                continue
+            try:
+                self.check_background(sid, BACKGROUND_SWEEP_LIMIT)
+            except AuthError:
+                pass
+            except Exception as e:  # noqa: BLE001
+                log.warning("background sweep: %s", e)
 
     def stop_monitors(self):
+        self._sweep_stop.set()
         with self.lock:
             for m in self.monitors.values():
                 m.stop()

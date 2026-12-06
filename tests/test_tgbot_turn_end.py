@@ -901,6 +901,39 @@ def test_background_sweep_backfills_between_turns(env):
     assert sum("between turns" in (t or "") for t in env.tg.texts()) == 1
 
 
+def test_concurrent_background_checks_send_reply_once(env):
+    """Monitor and sweep checks for one session must not both pass the
+    ledger check and deliver the same backfilled reply."""
+    env.bot.seed_ledger(None, 100)
+    history = [ev(101, "message.assistant", "concurrent reply", status="completed")]
+    env.bot.muse.history = lambda *_a, **_k: list(history)
+    orig = env.tg.call
+    entered = []
+    entered_lock = threading.Lock()
+    both_entered = threading.Event()
+
+    def slow_send(method, _http_timeout=None, _retries=None, **params):
+        if method == "sendMessage" and "concurrent reply" in (params.get("text") or ""):
+            with entered_lock:
+                entered.append(1)
+                if len(entered) == 2:
+                    both_entered.set()
+            # Pre-fix, the second check reaches here too. Post-fix it is
+            # serialized behind the first, so this wait simply times out.
+            both_entered.wait(0.5)
+        return orig(method, _http_timeout, _retries, **params)
+
+    env.tg.call = slow_send
+    threads = [threading.Thread(target=env.bot.check_background, args=(None,))
+               for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(2)
+    assert not any(thread.is_alive() for thread in threads)
+    assert sum("concurrent reply" in (t or "") for t in env.tg.texts()) == 1
+
+
 def test_background_sweeper_timer_runs_without_events(env, monkeypatch):
     calls = []
     monkeypatch.setattr(env.bot, "sweep_background_once",

@@ -849,3 +849,32 @@ def test_tgapi_pool_post_is_bounded(monkeypatch):
     with pytest.raises(concurrent.futures.TimeoutError):
         api.call("sendMessage", _http_timeout=1, chat_id=1, text="x")
     assert time.monotonic() - t0 < 5
+
+
+def test_background_statusless_text_delivers_after_grace(env):
+    """Text out but payload.status never flips: after grace, deliver once."""
+    env.bot.seed_ledger(None, 100)
+    history = [ev(101, "message.assistant", "status lag reply", status=None)]
+    env.bot.muse.history = lambda *_a, **_k: list(history)
+    now = [1000.0]
+    env.bot.clock = lambda: now[0]
+    env.bot.check_background(None)
+    assert not any("status lag reply" in (t or "") for t in env.tg.texts())
+    now[0] += tgbot.STATUS_GRACE + 1
+    env.bot.check_background(None)
+    assert sum("status lag reply" in (t or "") for t in env.tg.texts()) == 1
+    env.bot.check_background(None)
+    assert sum("status lag reply" in (t or "") for t in env.tg.texts()) == 1
+
+
+def test_monitor_idle_recheck_without_events(env, monkeypatch):
+    """No scoped event after turn end: tick still rechecks history periodically."""
+    calls = []
+    monkeypatch.setattr(env.bot, "check_background",
+                        lambda sid, limit=15: calls.append((sid, limit)))
+    m = tgbot.Monitor(env.bot, None)
+    m.dirty_at = None
+    m.last_progress = time.monotonic()
+    m.last_check = time.monotonic() - tgbot.MONITOR_RECHECK - 1
+    assert m.tick() is False
+    assert calls == [(None, 60)]

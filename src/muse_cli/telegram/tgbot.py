@@ -63,6 +63,8 @@ WATCHDOG = 20                # a turn with no live record this long is re-checke
 MONITOR_WATCHDOG = 60         # a monitor with no scoped progress this long resubscribes + checks history
 MONITOR_IDLE = 60             # monitor subscribe: no record this long ends the stream
 MONITOR_OVERALL = 300         # monitor subscribe: hard cap, then resubscribe
+MONITOR_RECHECK = 30          # idle history recheck: catches status flips after turn end
+STATUS_GRACE = 30             # text unchanged this long without completed status still delivers
 MEDIA_WAIT_TOTAL = 300        # shared budget for all of one turn's live-media jobs
 MEDIA_FETCH_WAIT = 120        # bound on waiting for one prefetched media download
 CLAIM_CHAIN_MAX = 3           # claim takeovers followed before taking over anyway
@@ -676,6 +678,7 @@ class Bot:
         self.warned_no_forever = set()  # approval ids already warned about (warning only)
         self.auto_log = []         # (time, approval_id, title, decision, kind, scope) auto-approved
         self.monitors = {}
+        self._writing_seen = {}    # (session, seq) -> (text, first_seen clock)
         self.watch_buf = []
         self.watch_last = 0.0
         self.pool = None if sync else ThreadPoolExecutor(max_workers=4, thread_name_prefix="tg-cmd")
@@ -3268,7 +3271,29 @@ class Bot:
         mine = [e for e in evs if (e.get("seq") or 0) > boundary
                 and e.get("event_name") == "message.assistant" and ev_text(e)]
         writing = [e for e in mine if not _payload(e).get("status")]
+        # Grace: text present but status never flips to completed (the
+        # message is updated in place, status lags). If the same text is
+        # unchanged for STATUS_GRACE, deliver it instead of dropping it
+        # forever once the turn ends and nobody rechecks.
+        now = self.clock()
+        graced = set()
+        for e in writing:
+            seq = e.get("seq") or 0
+            key = (session_id, seq)
+            text = ev_text(e)
+            seen = self._writing_seen.get(key)
+            if seen and seen[0] == text:
+                if now - seen[1] >= STATUS_GRACE:
+                    graced.add(seq)
+            else:
+                self._writing_seen[key] = (text, now)
+        for key in [k for k in self._writing_seen
+                    if k[0] == session_id and k[1] not in
+                    {(e.get("seq") or 0) for e in writing}]:
+            del self._writing_seen[key]
+        writing = [e for e in writing if (e.get("seq") or 0) not in graced]
         valid_seqs = {r["seq"] for r in replies_after(evs, boundary, upto=top) if r.get("text")}
+        valid_seqs |= graced
         new = [e for e in mine if (e.get("seq") or 0) in valid_seqs]
         if writing:                 # still being written: pick it up once complete
             top = min(e.get("seq") or 0 for e in writing) - 1
@@ -3426,6 +3451,7 @@ class Monitor(threading.Thread):
         self.session_id = session_id
         self.stop_ev = threading.Event()
         self.dirty_at = 0.0       # check once at start (sets the watermark); monotonic
+        self.last_check = 0.0     # last background history check; monotonic
         self.last_progress = None  # monotonic time of the last scoped turn signal
         self.resumed = False      # after a drop: read further back in history
 
@@ -3507,9 +3533,14 @@ class Monitor(threading.Thread):
         if self.last_progress is None:
             self.last_progress = now
         watchdog = now - self.last_progress > MONITOR_WATCHDOG
-        if (self.dirty_at is not None and now - self.dirty_at > 1.5) or watchdog:
+        # Idle recheck: a reply whose status flips to completed after the
+        # turn ended produces no new scoped event, so event-driven checks
+        # alone lose it. Recheck history periodically regardless.
+        idle_recheck = now - self.last_check >= MONITOR_RECHECK
+        if (self.dirty_at is not None and now - self.dirty_at > 1.5) or watchdog or idle_recheck:
             self.dirty_at = None
-            limit, self.resumed = (60 if self.resumed else 15), False
+            self.last_check = now
+            limit, self.resumed = (60 if self.resumed or idle_recheck else 15), False
             try:
                 self.bot.check_background(self.session_id, limit)
             except AuthError:

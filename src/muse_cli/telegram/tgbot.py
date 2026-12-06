@@ -124,8 +124,12 @@ def _payload(ev):
 
 
 def ev_text(ev):
+    from ..wait import clean_text
     p = _payload(ev)
-    return p.get("display_text") or p.get("content") or ev.get("display_text") or ""
+    text = p.get("display_text") or p.get("content") or ev.get("display_text") or ""
+    # Muse embeds [[hatch_widget:...]] in the text; the options travel in the
+    # payload and become buttons, so the marker must never reach the chat.
+    return clean_text(text)
 
 
 def fmt_secs(s):
@@ -159,9 +163,10 @@ GENERIC_ANSWERS = [("👍 是", "是"), ("👎 否", "否"), ("▶️ 继续", "
 
 
 def _delivery_replies(replies):
+    from ..wait import clean_text
     result = []
     for reply in replies or []:
-        text = str(reply.get("text") or "").strip()
+        text = clean_text(str(reply.get("text") or ""))
         if text:
             result.append({**reply, "text": text})
     return result
@@ -2030,6 +2035,8 @@ class Bot:
 
         The status bubble is deleted first and recreated afterwards, so replies
         always land above it and the status keeps sitting at the bottom."""
+        from ..wait import clean_text
+        text = clean_text(text)
         if turn.finished or not (text or "").strip():
             return
         with turn.lock:

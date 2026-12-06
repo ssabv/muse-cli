@@ -29,6 +29,13 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
+def _turn(bot):
+    turn = tgbot.Turn(bot, OWNER, None, "Main")
+    turn.user_seq = 1
+    bot.inflight_turns.append(turn)
+    return turn
+
+
 @pytest.fixture
 def bot(home):
     return tgbot.Bot(FakeTelegram(), muse=tgbot.Muse(connector=Server().connect), sync=True)
@@ -79,3 +86,18 @@ def test_the_owner_turn_moves_when_the_user_speaks_again(bot):
     bot.remember_user_seq(None, 200)
     assert bot.claim_media(OWNER, None, 150, r, turn_seq=bot.media_turn_of(None, 150)) is True
     assert bot.claim_media(OWNER, None, 250, r, turn_seq=bot.media_turn_of(None, 250)) is True
+
+
+def test_widget_marker_never_reaches_the_chat(bot):
+    """Muse's [[hatch_widget:...]] is a button placeholder, not text."""
+    marker = "[[hatch_widget:widget-7660d4a1-5f37-4ba4-85f2-e40a8bbf0570]]"
+    bot.send_live_reply(_turn(bot), "seq:1", "要点哪个？\n\n" + marker, {"chat_event_seq": 1})
+    texts = [p.get("text") for p in bot.api.sent("sendMessage")]
+    body = [t for t in texts if "要点哪个" in (t or "")]
+    assert body and "hatch_widget" not in body[0]
+
+
+def test_widget_marker_is_stripped_from_delivered_replies(bot):
+    from muse_cli.telegram.tgbot import _delivery_replies
+    out = _delivery_replies([{"seq": 1, "text": "选一个 [[hatch_widget:w1]]"}])
+    assert out[0]["text"] == "选一个"

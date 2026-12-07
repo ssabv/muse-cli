@@ -1425,7 +1425,7 @@ def test_background_messages_forwarded_once(env):
     assert "still writing" in env.tg.sent()[-1]["text"] and len(env.tg.sent()) == 2
 
 
-def test_background_forward_only_completed_non_self_replies(env):
+def test_background_forwards_completed_replies_and_pushes(env):
     env.bot.check_background(None)
     env.s.add(None, "message.assistant", "valid reply")
     env.s.add(None, "message.assistant", "proactive", reply_to_message_id="m102")
@@ -1433,7 +1433,13 @@ def test_background_forward_only_completed_non_self_replies(env):
     env.bot.check_background(None)
     texts = [p.get("text", "") for p in env.tg.sent()]
     assert sum("valid reply" in text for text in texts) == 1
-    assert not any("proactive" in text or "interrupted draft" in text for text in texts)
+    # A proactive push that lands between turns has no other path: forward it
+    # once (the ledger prevents a repeat), but never an unfinished draft.
+    assert sum("proactive" in text for text in texts) == 1
+    assert not any("interrupted draft" in text for text in texts)
+    env.bot.check_background(None)
+    texts = [p.get("text", "") for p in env.tg.sent()]
+    assert sum("proactive" in text for text in texts) == 1
 
 
 def test_background_skips_busy_session(env):

@@ -1025,6 +1025,16 @@ def cmd_download(args):
         gw.close()
 
 
+def reply_relation(ev, payload):
+    """Return the quoted message ID and whether the event references itself."""
+    target = ev.get("reply_to_message_id") or payload.get("reply_to_message_id") or None
+    mid = payload.get("message_id") or ev.get("message_id")
+    # Proactive pushes point at themselves; a quote names another message.
+    if target and target == mid:
+        return None, True
+    return target, False
+
+
 def is_reply(ev, baseline):
     """True for a genuine assistant reply (not a proactive push).
 

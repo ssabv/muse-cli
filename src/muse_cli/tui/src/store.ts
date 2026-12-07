@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react"
 import type {
+  Approval,
   Chat,
   ChatFile,
   ConnectionState,
@@ -36,13 +37,19 @@ export type Overlay =
   | null
   | { kind: "palette"; query: string }
   | { kind: "help" }
+  | { kind: "copy" }
   | { kind: "prompt"; title: string; placeholder: string; initial: string; action: "new_chat" | "rename"; target?: string }
   | { kind: "confirm"; title: string; body: string; confirm: string; danger?: boolean; run: () => void }
   | { kind: "detail"; title: string; subtitle?: string; body: DetailBody; loading?: boolean }
+  | { kind: "quote" }
+  | { kind: "approvals" }
 
 export type BootPhase = "starting" | "connecting" | "auth" | "ready" | "fatal"
 
-export type Pending = { key: string; text: string; at_ms: number; failed?: boolean }
+export type Pending = { key: string; text: string; at_ms: number; failed?: boolean; reply_to?: string | null }
+
+/** A message the next send replies to; its preview text comes from `messages`. */
+export type Quote = { id: string; role: "user" | "assistant" }
 
 export type State = {
   phase: BootPhase
@@ -61,6 +68,8 @@ export type State = {
   thinkingSince: number | null
   awaiting: boolean
   pending: Pending[]
+  /** The message the next send will quote, shown above the message box. */
+  quote: Quote | null
   view: View
   focus: "composer" | "sidebar" | "list"
   /** null shows the rail in wide chats only; Ctrl+B pins it open or shut. */
@@ -71,6 +80,7 @@ export type State = {
   overlay: Overlay
   toasts: Toast[]
   unread: number
+  approvals: Approval[]
   feed: Loadable<FeedUnit[]>
   goals: Loadable<Goal[]>
   ideas: Loadable<Idea[]>
@@ -109,6 +119,7 @@ export function initialState(): State {
     thinkingSince: null,
     awaiting: false,
     pending: [],
+    quote: null,
     view: "chat",
     focus: "composer",
     sidebarOpen: null,
@@ -117,6 +128,7 @@ export function initialState(): State {
     overlay: null,
     toasts: [],
     unread: 0,
+    approvals: [],
     feed: { status: "idle" },
     goals: { status: "idle" },
     ideas: { status: "idle" },

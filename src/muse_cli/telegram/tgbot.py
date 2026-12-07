@@ -3345,6 +3345,14 @@ class Bot:
         writing = [e for e in writing if (e.get("seq") or 0) not in graced]
         valid_seqs = {r["seq"] for r in replies_after(evs, boundary, upto=top) if r.get("text")}
         valid_seqs |= graced
+        # Proactive pushes (reply_to pointing at the message itself) are dropped
+        # by replies_after, and a turn only delivers the ones that arrive while
+        # it runs. Everything else lands here: completed, has text, not in the
+        # ledger. The ledger keeps this from repeating a turn's own delivery.
+        pushes = {e.get("seq") or 0 for e in mine
+                  if str((_payload(e) or {}).get("status") or "").lower() == "completed"
+                  and ev_text(e) and not _payload(e).get("is_thread")}
+        valid_seqs |= pushes
         new = [e for e in mine if (e.get("seq") or 0) in valid_seqs]
         if writing:                 # still being written: pick it up once complete
             top = min(e.get("seq") or 0 for e in writing) - 1

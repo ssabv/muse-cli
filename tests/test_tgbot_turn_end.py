@@ -949,3 +949,20 @@ def test_background_sweeper_timer_runs_without_events(env, monkeypatch):
     stop.set()
     thread.join(2)
     assert calls
+
+
+def test_background_delivers_a_between_turns_proactive_push(env):
+    """A self-referential completed push that no turn was running for still goes
+    out (seq 9076/9085/9140 were lost between turns)."""
+    env.bot.seed_ledger(None, 100)
+    push = ev(101, "message.assistant", "DSH 又超时了，GPT 已修好 zh.15。")
+    push["reply_to_message_id"] = "exec-1"
+    push["payload"]["reply_to_message_id"] = "exec-1"
+    push["payload"]["metadata"] = {"root_message_execution_id": "exec-1"}
+    env.bot.muse.history = lambda *_a, **_k: [push]
+
+    env.bot.check_background(None)
+    assert sum("DSH 又超时了" in (t or "") for t in env.tg.texts()) == 1
+
+    env.bot.check_background(None)      # the ledger keeps it a one-off
+    assert sum("DSH 又超时了" in (t or "") for t in env.tg.texts()) == 1

@@ -16,10 +16,12 @@ import { Splash } from "./components/Splash"
 import { Transcript } from "./components/Transcript"
 
 function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean }) {
+  const { ctl } = useApp()
   const focus = useS((s) => s.focus)
   const view = useS((s) => s.view)
   const awaiting = useS((s) => s.awaiting)
   const approvals = useS((s) => s.approvals.length)
+  const call = useS((s) => s.voiceCall)
   const off = useS((s) => s.view !== "chat" && s[s.view].off === true)
   const composing = view === "chat" && focus === "composer"
   const showSend = composing && !props.inlineSend
@@ -36,6 +38,19 @@ function StatusBar(props: { width: number; inlineSend: boolean; aligned: boolean
       {panel && props.width >= (view === "files" ? 38 : 56) ? (props.width >= 128 ? panel : panel.slice(0, 1)).map(([key, label]) => <Kbd key={key} k={key} label={label} dim />) : null}
       {panel && props.width >= 70 ? <Kbd k="r" label="Refresh" dim /> : null}
       <box flexGrow={1} />
+      {call !== "idle" ? (
+        <box flexDirection="row" flexShrink={0} gap={tiny ? 1 : 2} onMouseDown={call !== "ending" ? () => void ctl.stopVoiceCall() : undefined}>
+          <text fg={call === "active" ? theme.green : theme.yellow} flexShrink={0} selectable={false}>
+            📞 {call === "connecting" ? "Connecting…" : call === "installing" ? "Installing voice…" : call === "ending" ? "Hanging up…" : "On call"}
+          </text>
+          {call !== "ending" ? <Kbd k="Ctrl+T" label={tiny ? "" : "Hang up"} dim /> : null}
+        </box>
+      ) : view === "chat" ? (
+        <box flexDirection="row" flexShrink={0} gap={1} onMouseDown={() => void ctl.startVoiceCall()}>
+          <text fg={theme.link} flexShrink={0} selectable={false} wrapMode="none">{tiny ? "📞" : "📞 Call Muse"}</text>
+          <Kbd k="Ctrl+T" dim />
+        </box>
+      ) : null}
       {approvals ? <Kbd k="F2" label={tiny ? "" : plural(approvals, "approval")} dim /> : null}
       <Kbd k="Ctrl+K" label={tiny || (panel && props.width < 70) ? "Palette" : "Command palette"} dim />
       {props.width >= SIDEBAR_MIN ? <Kbd k="Tab" label={focus === "sidebar" ? "Back" : "Chats"} dim /> : null}
@@ -96,6 +111,7 @@ export function App() {
   const view = useS((s) => s.view)
   const focus = useS((s) => s.focus)
   const overlay = useS((s) => s.overlay)
+  const dictationDraft = useS((s) => s.dictationDraft)
   const sidebarOpen = useS((s) => s.sidebarOpen)
   const sidebarPeek = useS((s) => s.sidebarPeek)
   const dims = useTerminalDimensions()
@@ -117,6 +133,27 @@ export function App() {
     if (!showSidebar && focus === "sidebar") store.set({ focus: view === "chat" ? "composer" : "list" })
     if (sidebarPeek && focus !== "sidebar") store.set({ sidebarPeek: false })
   }, [showSidebar, focus, view, sidebarPeek])
+
+  useEffect(() => {
+    if (!dictationDraft || view !== "chat") return
+    composer.current?.insertDictation(dictationDraft)
+    store.set({ dictationDraft: null })
+  }, [dictationDraft, view, store])
+
+  function copySelection(): boolean {
+    const selected = renderer.getSelection()?.getSelectedText() ?? ""
+    if (!selected.trim()) return false
+    void copyText(renderer, selected).then((ok) => ctl.toast(ok ? "Copied selection" : "This terminal can't set the clipboard", ok ? "success" : "error"))
+    return true
+  }
+
+  // With mouse reporting on, the terminal never sees the drag, so its own Cmd+C
+  // and right-click Copy find nothing selected. Copy as soon as the drag ends.
+  useEffect(() => {
+    const onSelection = () => void copySelection()
+    renderer.on("selection", onSelection)
+    return () => void renderer.off("selection", onSelection)
+  }, [renderer])
 
   // Selection order is visual, not drag order. Only infer a target within one message.
   function selectedMessage(sel: Selection | null): number | null {
@@ -278,11 +315,31 @@ export function App() {
       if (key.ctrl && name === "c") return done(), ctl.onQuit()
       return
     }
+    // Cmd+C only arrives where the terminal forwards it (kitty keyboard protocol). Some
+    // terminals reserve plain Ctrl+Insert for their own copy, so Shift is optional there.
+    const copyKey = (key.super && name === "c") || (key.ctrl && key.shift && name === "c") || (key.ctrl && name === "insert")
+    if (copyKey && !s.overlay) {
+      done()
+      const copied = copySelection()
+      if (name === "insert") renderer.clearSelection()
+      if (!copied) ctl.setOverlay({ kind: "copy" })
+      return
+    }
     if (key.ctrl && name === "c") {
       done()
       if (s.overlay) return ctl.setOverlay(null)
       if (composer.current?.clear()) return
       return ctl.onQuit()
+    }
+    // Ctrl+G stops or cancels dictation even with an overlay open; starting needs the message box.
+    if (key.ctrl && name === "g") {
+      if (s.dictation !== "idle") return done(), ctl.toggleDictation()
+      if (!s.overlay && s.view === "chat" && s.focus === "composer") return done(), ctl.toggleDictation()
+    }
+    // Ctrl+T hangs up even with an overlay open; starting needs the chat view and no overlay.
+    if (key.ctrl && name === "t") {
+      if (s.voiceCall !== "idle") return done(), void ctl.stopVoiceCall()
+      if (!s.overlay && s.view === "chat") return done(), void ctl.startVoiceCall()
     }
     if (s.overlay) {
       if (name === "escape") {
@@ -304,19 +361,6 @@ export function App() {
       const seq = sel?.getSelectedText().trim() ? selectedMessage(sel) : null
       if (seq === null || !ctl.quoteSelection(seq)) return ctl.quoteMessage()
       renderer.clearSelection()
-      return
-    }
-    // Some terminals reserve plain Ctrl+Insert for their own copy, so Shift is optional.
-    if (key.ctrl && name === "insert") {
-      done()
-      const selected = renderer.getSelection()?.getSelectedText() ?? ""
-      if (!selected.trim()) {
-        renderer.clearSelection()
-        return ctl.setOverlay({ kind: "copy" })
-      }
-      renderer.clearSelection()
-      const ok = copyText(renderer, selected)
-      ctl.toast(ok ? "Copied selection" : "This terminal can't set the clipboard", ok ? "success" : "error")
       return
     }
     if (name === "f1") return done(), ctl.setOverlay({ kind: "help" })

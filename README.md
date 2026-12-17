@@ -12,7 +12,70 @@ Talk to your personal muse.ai AI agent from the terminal.
 
 </div>
 
-https://github.com/user-attachments/assets/8c9aefe8-c5a4-4e4b-9393-48e2325f99a9
+[![The muse-cli website: Jolly, the Muse mascot, in front of the muse-cli title and the install command](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/website.webp)](https://muse-cli-web.web.app)
+
+## Quick Start
+
+One command installs everything and opens Muse. You don't need Python or
+anything else installed first.
+
+**macOS, Linux, WSL:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.ps1 | iex
+```
+
+From `cmd.exe`, run
+`powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.ps1 | iex"`.
+In Git Bash, the `curl` command works too. It hands off to the PowerShell
+installer.
+
+![The muse-cli full-screen app in demo mode](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/tui.png)
+
+The installer checks for each piece, installs only what is missing, and
+prints what it found:
+
+- [uv](https://docs.astral.sh/uv/), which also fetches a Python 3.10+ when
+  your system has none
+- the `muse-cli` command from the zh-cn fork; calls and dictation install
+  voice support on first use when your platform supports it
+- the agent skill, at `~/.agents/skills/muse-cli`
+- [Bun](https://bun.sh) 1.3.14 or later, for the full-screen app (on Linux,
+  the Bun installer needs `unzip`)
+
+Then it opens Muse in the same terminal. If it's your first time, follow the
+sign-in prompt there. Run it again at any time to repair or upgrade an install.
+
+To install without opening the app, replace `| bash` with
+`| MUSE_CLI_NO_LAUNCH=1 bash`, or in PowerShell run
+`$env:MUSE_CLI_NO_LAUNCH = '1'` first. CI and installs without a terminal skip
+the launch automatically. Set `MUSE_CLI_NO_BUN=1` the same way to skip Bun; bare
+`muse-cli` then opens the plain chat.
+
+On fresh Debian/Ubuntu, Fedora, Arch, or Alpine systems, the installer adds
+missing `curl`, `git`, and CA certificates with the system package manager.
+No `curl` yet? Use `wget -qO- https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash`.
+On a Grok Bot box, the installer uses its shared skill directory; set
+`MUSE_CLI_SKILLS` to choose another skills root.
+
+Already use Python tools? Install the package directly from the fork:
+
+```bash
+uv tool install git+https://github.com/ssabv/muse-cli.git@zh-cn   # or: pipx install git+https://github.com/ssabv/muse-cli.git@zh-cn
+```
+
+The command is `muse-cli`. The name `muse` belongs to Muse Code on many machines.
+
+Upgrade with `muse-cli update`. It also refreshes the agent skill if you installed one (the skill ships inside the package, so it always matches the CLI). `muse-cli update --skill` refreshes or installs just the skill, with no package upgrade. In a terminal it checks the `zh-cn` branch once a day and shows newer versions in the full-screen app and on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
+
+If you installed with uv, pipx, or pip instead, follow [Log in once](#log-in-once)
+before running commands that talk to Muse.
 
 ## What is this?
 
@@ -31,32 +94,6 @@ commands for you. Live session below: a Droid worker runs `muse-cli status`
 and `muse-cli goals`, then reports back.
 
 ![Droid agent using muse-cli to check status and goals](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/demo-agent.png)
-
-## Quick Start
-
-```bash
-uv tool install git+https://github.com/ssabv/muse-cli.git@zh-cn   # or: pipx install git+https://github.com/ssabv/muse-cli.git@zh-cn
-```
-
-The command is `muse-cli`. The name `muse` belongs to Muse Code on many machines.
-
-The installer sets up the CLI, copies the skill to `~/.agents/skills/muse-cli`,
-and opens Muse in the same terminal. If it’s your first time, follow the
-sign-in prompt there:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash
-```
-
-On a fresh Debian/Ubuntu (also Fedora, Arch, Alpine) the installer adds missing `curl`, `git` and CA certificates with the system package manager (via `sudo` when not root), installs `uv`, and puts `muse-cli` on your PATH for new terminals. No curl yet? Use `wget -qO- https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash`.
-
-For install only, replace `| bash` with `| MUSE_CLI_NO_LAUNCH=1 bash`.
-CI and installs without a terminal skip the launch automatically.
-
-Upgrade with `muse-cli update`. It also refreshes the bundled agent skill; `muse-cli update --skill` refreshes or installs only the skill. In a terminal it checks the `zh-cn` branch once a day and shows newer versions in the full-screen app and on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
-
-If you installed with uv, pipx, or pip instead, follow [Log in once](#log-in-once)
-before running commands that talk to Muse.
 
 ## Log in once
 
@@ -322,17 +359,45 @@ dependencies, which takes a few seconds once per release.
   palette. If you selected text within one message, `Ctrl+R` quotes that message
   directly. A preview sits above the message box (`Esc` cancels), and the sent
   reply shows the quoted message above its bubble.
-- Drag over message text and press `Ctrl+Shift+Insert` to copy the selection.
-  With nothing selected, the shortcut opens a message picker. On Mac keyboards
-  without Insert, use `Ctrl+K` → **Copy a message…** to open it. Copying
-  requires OSC 52 clipboard-write support in your outer terminal, including
-  over SSH. In tmux, enable `set -g allow-passthrough on` in `~/.tmux.conf`.
+- Drag over message text to copy it: the selection goes to the clipboard when
+  you let go. `Cmd+C` and `Ctrl+Shift+C` copy it again where the terminal
+  passes those keys on, and so does `Ctrl+Shift+Insert`. With nothing
+  selected, these shortcuts open a message picker, as does `Ctrl+K` →
+  **Copy a message…**. A local session writes the system clipboard directly.
+  Over SSH, copying needs OSC 52 clipboard-write support in your outer
+  terminal. In tmux, enable `set -g allow-passthrough on` in `~/.tmux.conf`.
+- `Ctrl+T` (or clicking **Call Muse** in the status bar) starts and hangs up a
+  voice call to Muse over ICE-TCP. Starting needs the chat view open with no
+  overlay; hanging up works anywhere. The command palette has both too. Run
+  `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` for a local WebRTC loopback to check the
+  audio path. The WebRTC stack requires Python 3.11+. The one-line installers
+  include it. On any other install, the first call installs it (the status bar
+  shows **Installing voice…**) and then connects. To install it yourself, use
+  `pip install 'muse-cli[voice] @ git+https://github.com/ssabv/muse-cli.git@zh-cn'`.
+  On macOS, calls use the default microphone and speaker directly, with echo
+  cancellation built in, so laptop speakers work. Allow microphone access for
+  your terminal. Windows takes the same path but is untested. On Linux with
+  `arecord` and `aplay`, Cosmos opens temporary PulseAudio echo-cancel devices
+  for each call and falls back to the regular devices; without those tools it
+  needs PortAudio (`libportaudio2`). Setup errors go to `~/.config/muse-cli/tui.log`.
 - Pending approvals open a picker and show an action summary above the message
   box. In the picker, use `PgUp`/`PgDn` to scroll the request details,
   `←`/`→` to choose an option, and `Enter` to send it. Use `Esc` to close
   and `F2` to reopen. If the request changes, review it and choose again.
   Expired requests clear even while offline, and options must fit on screen
   before you can send a decision.
+- Press `Ctrl+G` (or click the 🎙 in the message box) to dictate, and press it
+  or click again to stop. It also cancels while the mic is starting or while
+  you wait for the final transcript, and the command palette offers both.
+  Microphone audio is sent to Voyager for transcription. Partial text appears
+  above the box, and the final text lands in the box for you to edit before
+  sending.
+- Dictation opens the microphone the way a call does: on macOS and Windows,
+  the default input device through PortAudio, from the same `voice` extra
+  (installed on first use when missing). Allow microphone access for your
+  terminal in System Settings → Privacy & Security → Microphone; without it
+  macOS records silence, and the app says so. Linux uses `arecord`
+  (alsa-utils) when it is there, and PortAudio otherwise.
 
 `muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
 Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.
@@ -502,6 +567,9 @@ found during reverse engineering.
 
 ## Development
 
+Droid Office uses `.droid-office.json` to install Python and TUI dependencies
+with uv and Bun in each new worktree without copying local files.
+
 ```bash
 git clone -b zh-cn https://github.com/ssabv/muse-cli.git
 cd muse-cli
@@ -516,7 +584,7 @@ muse-cli/
 assets/              README artwork (generated with Muse Image) and app screenshots
 docs/PROTOCOL.md     protocol reference for re-derivation
 docs/TUI.md          the full-screen app and its bridge protocol
-scripts/             release version bump helper, route table extractor
+scripts/             route table extractor
 site/                landing page (Firebase Hosting)
 skills/muse-cli/     agent skill
 src/muse_cli/
@@ -525,17 +593,25 @@ src/muse_cli/
   tui.py             launches the full-screen app (finds Bun, caches the app)
   tui/               the full-screen app: TypeScript on OpenTUI and Bun
   bridge.py          JSON-lines bridge the app talks to muse.ai through
+  dictation.py       microphone capture and the Voyager ASR WebSocket
   demo.py            made-up data for `muse-cli tui --demo`
   browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
   gateway.py         gateway client (auth, Noise transport, subscriptions)
   conn.py            shared warm connection: heartbeat, reconnect, retries
+  voice_call.py      voice call signaling: media endpoint, ULLC JOIN, call lifecycle
+  media.py           WebRTC audio for calls (optional `voice` extra)
+  devices.py         sound card for calls: PortAudio, playout buffer, echo cancellation
+  ice_tcp.py         ICE-TCP media transport for Cosmos calls
+  audio.py           microphone capture for voice calls
+  extras.py          installs the `voice` extra on the first call
   routes.json        457 gateway methods extracted from the web client
   update.py          daily update notice and `muse-cli update`
   skill.py           installs and refreshes the bundled agent skill
   desc0.bin          protobuf descriptors for the wire framing
   desc1.bin
 tests/               unit tests (no network)
-install.sh           CLI + skill installer
+install.sh           one-line installer for macOS and Linux (uv, CLI, skill, Bun)
+install.ps1          the same installer for Windows PowerShell
 pyproject.toml
 ```
 

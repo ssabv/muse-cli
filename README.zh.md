@@ -6,16 +6,60 @@
 
 [English](README.md)
 
-[![PyPI](https://img.shields.io/pypi/v/muse-cli?style=for-the-badge)](https://pypi.org/project/muse-cli/)
-[![Python](https://img.shields.io/pypi/pyversions/muse-cli?style=for-the-badge)](https://pypi.org/project/muse-cli/)
-[![Downloads](https://img.shields.io/pepy/dt/muse-cli?style=for-the-badge)](https://pepy.tech/project/muse-cli)
-[![License: MIT](https://img.shields.io/github/license/nikships/muse-cli?style=for-the-badge)](https://github.com/nikships/muse-cli/blob/main/LICENSE)
-[![GitHub stars](https://img.shields.io/github/stars/nikships/muse-cli?style=for-the-badge)](https://github.com/nikships/muse-cli/stargazers)
+[![Version](https://img.shields.io/github/v/tag/ssabv/muse-cli?style=for-the-badge&label=version)](https://github.com/ssabv/muse-cli/tags)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue?style=for-the-badge)](https://github.com/ssabv/muse-cli/blob/zh-cn/pyproject.toml)
+[![License: MIT](https://img.shields.io/github/license/ssabv/muse-cli?style=for-the-badge)](https://github.com/ssabv/muse-cli/blob/zh-cn/LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/ssabv/muse-cli?style=for-the-badge)](https://github.com/ssabv/muse-cli/stargazers)
 [![Website](https://img.shields.io/badge/website-live-3fb950?style=for-the-badge)](https://muse-cli-web.web.app)
 
 </div>
 
-https://github.com/user-attachments/assets/8c9aefe8-c5a4-4e4b-9393-48e2325f99a9
+[![muse-cli 网站：Muse 吉祥物 Jolly 站在 muse-cli 标题和安装命令前](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/website.webp)](https://muse-cli-web.web.app)
+
+## 快速开始
+
+一条命令装好所有依赖并打开 Muse，无需事先安装 Python 或其他工具。
+
+**macOS、Linux、WSL：**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.sh | bash
+```
+
+**Windows（PowerShell）：**
+
+```powershell
+irm https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.ps1 | iex
+```
+
+在 `cmd.exe` 中运行
+`powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.ps1 | iex"`。
+在 Git Bash 中也可以使用上面的 `curl` 命令，它会转交给 PowerShell 安装脚本。
+
+![demo 模式下的 muse-cli 全屏应用](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/tui.png)
+
+安装脚本会逐项检查，只安装缺少的部分，并打印检查结果：
+
+- [uv](https://docs.astral.sh/uv/)，系统没有 Python 3.10+ 时它会自动下载一个
+- `muse-cli` 命令（来自 zh-cn 分支）；语音通话和听写会在首次使用时安装所需组件
+- 智能体技能，位于 `~/.agents/skills/muse-cli`
+- 全屏应用所需的 [Bun](https://bun.sh) 1.3.14 或更高版本（在 Linux 上，Bun 安装脚本需要 `unzip`）
+
+然后它会在同一个终端打开 Muse。首次使用时，请按提示登录。随时重新运行即可修复或升级安装。
+
+仅安装、不打开应用：把 `| bash` 换成 `| MUSE_CLI_NO_LAUNCH=1 bash`，或在 PowerShell 中先运行 `$env:MUSE_CLI_NO_LAUNCH = '1'`。CI 和没有终端的安装会自动跳过启动。用同样的方式设置 `MUSE_CLI_NO_BUN=1` 可跳过 Bun，此时直接运行 `muse-cli` 会打开普通聊天。
+
+已经在用 Python 工具？可以直接安装软件包：
+
+```bash
+uv tool install git+https://github.com/ssabv/muse-cli.git@zh-cn   # 或：pipx install git+https://github.com/ssabv/muse-cli.git@zh-cn
+```
+
+命令是 `muse-cli`。`muse` 这个名字在许多机器上属于 Muse Code。
+
+运行 `muse-cli update` 可升级 CLI，并同步更新已安装的技能。技能随软件包发布，与 CLI 版本保持一致。用 `pipx` 安装后，可以用 `muse-cli update --skill` 单独安装或更新技能，不升级软件包。在终端里使用时，muse-cli 每天检查一次 zh-cn 分支；有新版本时会在全屏应用和标准错误流（stderr）中提示，但不会自动升级。设置 `MUSE_NO_UPDATE_CHECK=1` 可关闭提示。输出重定向到管道或设置了 `CI` 时，不会显示提示。用 uv 安装的 CLI 可用 `uv tool uninstall muse-cli` 卸载。
+
+如果你用 uv 或 pipx 安装，请在运行与 Muse 通信的命令前先看[登录一次](#登录一次)。
 
 ## 这是什么？
 
@@ -31,27 +75,7 @@ https://github.com/user-attachments/assets/8c9aefe8-c5a4-4e4b-9393-48e2325f99a9
 
 向编程智能体提出请求，它可以使用 muse-cli 技能代你运行只读命令。下面的演示中，Droid 的一个工作智能体运行 `muse-cli status` 和 `muse-cli goals`，然后汇报结果。
 
-![Droid agent 使用 muse-cli 检查状态和目标](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/demo-agent.png)
-
-## 快速开始
-
-```bash
-uv tool install muse-cli      # 或：pipx install muse-cli   /   pip install muse-cli
-```
-
-命令是 `muse-cli`。`muse` 这个名字在许多机器上属于 Muse Code。
-
-安装脚本会安装 CLI，将技能复制到 `~/.agents/skills/muse-cli`，并在同一个终端打开 Muse。首次使用时，请按提示登录：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash
-```
-
-仅安装的话，把 `| bash` 换成 `| MUSE_CLI_NO_LAUNCH=1 bash`。CI 和没有终端的安装会自动跳过启动。
-
-运行 `muse-cli update` 可升级 CLI，并同步更新已安装的技能。技能随软件包发布，与 CLI 版本保持一致。用 `pip` 或 `pipx` 安装后，可以用 `muse-cli update --skill` 单独安装或更新技能，不升级软件包。在终端里使用时，muse-cli 每天检查一次 PyPI；有新版本时会在全屏应用和标准错误流（stderr）中提示，但不会自动升级。设置 `MUSE_NO_UPDATE_CHECK=1` 可关闭提示。输出重定向到管道或设置了 `CI` 时，不会显示提示。用 uv 安装的 CLI 可用 `uv tool uninstall muse-cli` 卸载。
-
-如果你用 uv、pipx 或 pip 安装，请在运行与 Muse 通信的命令前先看[登录一次](#登录一次)。
+![Droid agent 使用 muse-cli 检查状态和目标](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/demo-agent.png)
 
 ## 登录一次
 
@@ -228,8 +252,6 @@ muse-cli raw <method> --body '{}'                 # 直接调用任意一个网�
 
 ### 全屏应用
 
-![demo 模式下的 muse-cli 全屏应用](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/tui.png)
-
 在终端中，`muse-cli` 会打开基于 [OpenTUI](https://github.com/anomalyco/opentui) 的全屏应用。它需要 [Bun](https://bun.sh) 1.3.14 或更新版本；缺少 Bun 时，`muse-cli tui` 会提示安装。每个版本首次运行时，应用会复制到 `~/.cache/muse-cli/tui` 并安装依赖，只需几秒。
 
 - 回复会随生成进度实时显示，支持 Markdown、代码块和附件。点击回复中的 **Download**，或在 **Files** 标签页选中文件并按 `Enter`，即可保存到 `~/Downloads/muse`。
@@ -237,8 +259,11 @@ muse-cli raw <method> --body '{}'                 # 直接调用任意一个网�
 - `Ctrl+K` 跳转到任意聊天、Space 或操作。`Alt+1` 到 `Alt+7` 分别打开 Chat、Feed、Goals、Ideas、Tasks、Mail 和 Files。输入 `/` 查看命令，按 `F1` 查看所有快捷键。
 - `Ctrl+C` 清空消息框，消息框为空时退出。
 - 按 `Ctrl+R`，或在命令面板中选择 **Quote a message…**，可打开引用消息选择器。如果已选中同一条消息中的文字，按 `Ctrl+R` 会直接引用整条消息。消息框上方会显示引用预览（按 `Esc` 取消），发送后引用内容会显示在回复气泡上方。
-- 拖选消息中的文字后，按 `Ctrl+Shift+Insert` 复制。没有选中文字时，此快捷键会打开消息选择器。Mac 键盘没有 `Insert` 键时，按 `Ctrl+K`，然后选择 **Copy a message…**。复制需要外层终端支持并允许通过 OSC 52 写入剪贴板，通过 SSH 使用时也是如此。在 tmux 中，还需在 `~/.tmux.conf` 中启用 `set -g allow-passthrough on`。
+- 拖选消息中的文字，松开鼠标即复制到剪贴板。终端转发 `Cmd+C` 或 `Ctrl+Shift+C` 时，这两个键也会复制选中内容；`Ctrl+Shift+Insert` 同样可以。没有选中文字时，这些快捷键会打开消息选择器，也可以按 `Ctrl+K` 后选择 **Copy a message…**。在本机运行时直接写入系统剪贴板；通过 SSH 使用时，需要外层终端支持并允许通过 OSC 52 写入剪贴板。在 tmux 中，还需在 `~/.tmux.conf` 中启用 `set -g allow-passthrough on`。
+- 按 `Ctrl+T`（或点击状态栏中的 **Call Muse**）可发起或挂断与 Muse 的语音通话，媒体经 ICE-TCP 传输。发起通话需要聊天视图处于打开状态且没有浮层；挂断在任何位置都可以。命令面板中也有这两项。运行 `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` 可用本地 WebRTC 回环检查音频链路。WebRTC 组件需要 Python 3.11+，一键安装脚本会尝试安装；其他安装方式会在首次通话时自动从 zh-cn 分支安装（状态栏显示 **Installing voice…**），装好后自动连接。也可手动安装：`pip install 'muse-cli[voice] @ git+https://github.com/ssabv/muse-cli.git@zh-cn'`。macOS 上直接使用默认输入设备和扬声器，内置回声消除，因此笔记本外放也能用；请为终端授予输入设备权限。Windows 走同一条路径，但未测试。Linux 上装有 `arecord` 和 `aplay` 时，Cosmos 会为每次通话创建临时 PulseAudio 回声消除设备，失败时退回普通设备；缺少这两个工具则需要 PortAudio（`libportaudio2`）。设备初始化错误会写入 `~/.config/muse-cli/tui.log`。
 - 有待审批的请求时，应用会自动打开审批面板，并在消息框上方显示操作摘要。按 `PgUp` / `PgDn` 滚动查看详情，按 `←` / `→` 选择选项，再按 `Enter` 提交。按 `Esc` 关闭面板，按 `F2` 重新打开。如果请求内容有变，请重新查看并选择。即使离线，过期请求也会清除。只有所有选项都能完整显示在屏幕上时，才能提交决定。
+- 按 `Ctrl+G`（或点击消息框中的 🎙）开始听写，再按一次或再点一次停止。麦克风正在启动或正在等待最终文本时，同样的操作可取消。命令面板中也有这两项。输入的音频会发送到 Voyager 转写。实时文本显示在消息框上方，最终文本写入消息框，供你编辑后再发送。
+- 听写与通话使用同样的方式打开麦克风：macOS 和 Windows 通过 PortAudio 使用默认输入设备，依赖同一个 `voice` 组件（缺失时首次使用会自动安装）。请在系统设置 → 隐私与安全性 → 麦克风 中为终端授予权限；没有权限时 macOS 只会录到静音，应用会提示。Linux 上有 `arecord`（alsa-utils）时使用它，否则使用 PortAudio。
 
 `muse-cli tui --demo` 使用模拟数据，不会连接 muse.ai。设置 `MUSE_CLI_UI=plain` 后，不带参数运行 `muse-cli` 会打开纯文本聊天，而不是全屏应用。如果没有 Bun，或标准输入或标准输出未连接终端，`muse-cli` 也会打开纯文本聊天。问题会记录在 `~/.config/muse-cli/tui.log`。
 
@@ -258,9 +283,9 @@ muse-cli send "what's on my calendar today?" | jq -r .reply.text
 
 ## 工作原理
 
-![muse-cli 如何连接](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/how-it-works.webp)
+![muse-cli 如何连接](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/how-it-works.webp)
 
-![muse-cli 连接流程](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/flow.webp)
+![muse-cli 连接流程](https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/assets/flow.webp)
 
 完整的协议说明见 [docs/PROTOCOL.md](docs/PROTOCOL.md)，其中包括方法表和逆向分析时发现的服务器特殊行为。
 
@@ -276,7 +301,7 @@ muse-cli send "what's on my calendar today?" | jq -r .reply.text
 ## 开发
 
 ```bash
-git clone https://github.com/nikships/muse-cli.git
+git clone -b zh-cn https://github.com/ssabv/muse-cli.git
 cd muse-cli
 uv run muse-cli --help
 uv run python -m unittest discover -s tests   # 单元测试（不需要网络）
@@ -289,7 +314,7 @@ muse-cli/
 assets/              README 插图（由 Muse Image 生成）和应用截图
 docs/PROTOCOL.md     用于重新推导的协议参考
 docs/TUI.md          全屏应用及其 bridge 协议
-scripts/             发布版本号提升（CI 使用）、路由表提取器
+scripts/             路由表提取器
 site/                落地页（Firebase Hosting）
 skills/muse-cli/     agent skill
 src/muse_cli/
@@ -307,11 +332,12 @@ src/muse_cli/
   desc0.bin          用于划分传输消息帧的 Protobuf 描述符
   desc1.bin
 tests/               单元测试（不需要网络）
-install.sh           CLI + skill 安装器
+install.sh           macOS 和 Linux 一键安装脚本（uv、CLI、技能、Bun）
+install.ps1          Windows PowerShell 版安装脚本
 pyproject.toml
 ```
 
-发布流程和贡献者说明见 [AGENTS.md](AGENTS.md)。合并到 `main` 即发布一个版本。
+发布流程和贡献者说明见 [AGENTS.md](AGENTS.md)。版本和安装来源以 `zh-cn` 分支为准。
 
 ## 安装说明
 
@@ -323,8 +349,8 @@ pyproject.toml
 
 欢迎提交 issue 和 PR。如果协议发生变化，请记录哪个方法不再可用，并附上服务器返回的新错误信息。
 
-<a href="https://github.com/nikships/muse-cli/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=nikships/muse-cli" />
+<a href="https://github.com/ssabv/muse-cli/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=ssabv/muse-cli" />
 </a>
 
 ## 许可证
@@ -335,6 +361,6 @@ MIT 许可证。见 [LICENSE](LICENSE)。
 
 <div align="center">
 
-[![Star History Chart](https://api.star-history.com/svg?repos=nikships/muse-cli&type=Date)](https://star-history.com/#nikships/muse-cli&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=ssabv/muse-cli&type=Date)](https://star-history.com/#ssabv/muse-cli&Date)
 
 </div>

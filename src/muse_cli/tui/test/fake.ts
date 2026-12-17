@@ -3,7 +3,16 @@
 import type { Transport } from "../src/bridge"
 import type { Message, Session } from "../src/protocol"
 
-export type FakeOptions = { authFails?: boolean; mailOff?: boolean; delayMs?: number; streamMs?: number; failFirstSend?: boolean }
+export type FakeOptions = {
+  authFails?: boolean
+  mailOff?: boolean
+  dictationFails?: boolean
+  delayMs?: number
+  streamMs?: number
+  failFirstSend?: boolean
+  voiceCallFails?: boolean | "auth"
+  voiceStopStale?: boolean
+}
 
 const now = Date.now()
 const min = 60_000
@@ -41,12 +50,14 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
   const closeCbs: ((c: number | null) => void)[] = []
   const sent: any[] = []
   const approvals: any[] = []
+  let calling: string | null = null
   const delay = opts.delayMs ?? 5
   const emit = (obj: unknown) => setTimeout(() => lineCbs.forEach((cb) => cb(JSON.stringify(obj))), 0)
   const emitApprovals = () => emit({ event: "approvals", data: { pending: approvals } })
   const key = () => active ?? "main"
   let authed = !opts.authFails
   let failSend = opts.failFirstSend
+  let recordingId: string | null = null
 
   setTimeout(() => emit({ event: "ready", data: { version: "0.0.0-test", demo: true } }), 0)
 
@@ -142,6 +153,31 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         return { messages: [{ id: "em1", from: "TAP <no-reply@flytap.example>", subject: "Your flight to Lisbon", date: "2026-11-07 18:20", text: "Check-in opens tomorrow." }] }
       case "files":
         return { files: (data.messages[key()] ?? []).flatMap((m) => m.files.map((f) => ({ ...f, seq: m.seq, message_id: m.id }))) }
+      case "dictation_start": {
+        const recording_id = params.recording_id
+        if (opts.dictationFails) {
+          emit({ event: "dictation", data: { recording_id, state: "error", kind: "dictation", message: "No microphone recorder found. Install arecord (alsa-utils) or ffmpeg." } })
+          return { starting: true }
+        }
+        if (recordingId) throw { kind: "bad_request", message: "dictation is already recording" }
+        recordingId = recording_id
+        emit({ event: "dictation", data: { recording_id, state: "recording" } })
+        setTimeout(() => {
+          if (recordingId === recording_id) emit({ event: "dictation", data: { recording_id, state: "partial", text: "Streaming words" } })
+        }, delay * 2)
+        return { starting: true }
+      }
+      case "dictation_stop": {
+        const recording_id = params.recording_id
+        if (params.cancel) {
+          if (recordingId === recording_id) recordingId = null
+          return { stopping: false }
+        }
+        if (recordingId !== recording_id) throw { kind: "bad_request", message: "dictation is not recording" }
+        recordingId = null
+        setTimeout(() => emit({ event: "dictation", data: { recording_id, state: "done", text: "Hello from dictation." } }), delay)
+        return { stopping: true }
+      }
       case "approvals":
         return { pending: approvals }
       case "approval_decide": {
@@ -150,6 +186,19 @@ export function createFakeTransport(opts: FakeOptions = {}): Transport & { sent:
         emitApprovals()
         return { ok: true }
       }
+      case "voice_call_start":
+        if (opts.voiceCallFails) throw { kind: opts.voiceCallFails === "auth" ? "auth" : "gateway", message: "No microphone recorder found. Install arecord (alsa-utils) or ffmpeg." }
+        if (calling) throw { kind: "bad_request", message: "a call is already in progress" }
+        const started = params.attempt_id
+        calling = started
+        setTimeout(() => emit({ event: "voice_call", data: { attempt_id: started, state: "active" } }), delay)
+        return null
+      case "voice_call_stop":
+        if (!calling || opts.voiceStopStale || params.attempt_id !== calling) throw { kind: "bad_request", message: "no call is in progress" }
+        const ended = calling
+        calling = null
+        setTimeout(() => emit({ event: "voice_call", data: { attempt_id: ended, state: "ended", reason: "hung up" } }), delay)
+        return { stopping: true }
       case "download":
         return { rows: [{ path: params.path, file: `/tmp/${params.path.split("/").pop()}`, bytes: 10 }] }
       case "status":

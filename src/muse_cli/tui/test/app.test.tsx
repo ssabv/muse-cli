@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { testRender } from "@opentui/react/test-utils"
+import { createClipboard, createRendererClipboardAdapter, type HostClipboardService } from "@opentui/core"
 import { App } from "../src/app"
 import { Bridge } from "../src/bridge"
+import { setClipboard } from "../src/clipboard"
 import { AppContext } from "../src/context"
 import { Controller } from "../src/controller"
 import type { Approval, FileRef } from "../src/protocol"
@@ -9,6 +11,21 @@ import { Store } from "../src/store"
 import { createFakeTransport, type FakeOptions } from "./fake"
 
 let setup: Awaited<ReturnType<typeof testRender>> | null = null
+
+// Stands in for the system clipboard so tests never overwrite the real one.
+function fakeHost(written?: string[]): HostClipboardService {
+  return {
+    maxWriteBytes: 1 << 20,
+    read: async () => ({ status: "unsupported" }),
+    writeText: async (text) => {
+      if (!written) return { status: "unsupported" }
+      written.push(text)
+      return { status: "written" }
+    },
+    clear: async () => ({ status: "unsupported" }),
+    dispose: async () => {},
+  }
+}
 
 function approval(overrides: Partial<Approval> = {}): Approval {
   return {
@@ -30,7 +47,7 @@ afterEach(() => {
   setup = null
 })
 
-async function mount(width = 120, height = 36, opts: FakeOptions = {}) {
+async function mount(width = 120, height = 36, opts: FakeOptions = {}, renderOpts: { kittyKeyboard?: boolean } = {}, host = fakeHost()) {
   const store = new Store()
   const fake = createFakeTransport({ streamMs: 2, ...opts })
   const ctl = new Controller(new Bridge(fake), store)
@@ -40,8 +57,9 @@ async function mount(width = 120, height = 36, opts: FakeOptions = {}) {
     <AppContext.Provider value={{ ctl, store }}>
       <App />
     </AppContext.Provider>,
-    { width, height, exitOnCtrlC: false },
+    { width, height, exitOnCtrlC: false, ...renderOpts },
   )
+  setClipboard(setup.renderer, createClipboard({ host, terminal: createRendererClipboardAdapter(setup.renderer) }))
   // Store updates arrive from bridge callbacks, outside act(); real frames are what we assert on.
   ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = false
   await ctl.boot()
@@ -177,6 +195,108 @@ describe("App", () => {
     const { frame } = await mount(100, 30, { authFails: true })
     const f = await frame((x) => x.includes("signed in"))
     expect(f).toContain("sign in from browser")
+  })
+
+  test("Ctrl+G records and Ctrl+G again puts the transcript in the box without sending it", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    expect(store.get().dictation).toBe("recording")
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("Hello from dictation."))
+    expect(store.get().dictation).toBe("idle")
+    expect(fake.sent.some((r) => r.method === "send")).toBe(false)
+  })
+
+  test("clicking the mic starts dictation, and clicking it again stops it", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    const at = (f: string, text: string) => {
+      const lines = f.split("\n")
+      const y = lines.findIndex((l) => l.includes(text))
+      return [lines[y]!.indexOf(text) + 1, y] as const
+    }
+    const idle = await frame((x) => x.includes("🎙 Ctrl+G"))
+    await s.mockMouse.click(...at(idle, "🎙"))
+    const rec = await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    expect(store.get().dictation).toBe("recording")
+    await s.mockMouse.click(...at(rec, "🎙"))
+    await frame((x) => x.includes("Hello from dictation."))
+    expect(store.get().dictation).toBe("idle")
+    expect(fake.sent.some((r) => r.method === "send")).toBe(false)
+  })
+
+  test("dictation inserts at the cursor without duplicating the surrounding draft", async () => {
+    const { setup: s, frame, fake } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    await s.mockInput.typeText("abcdef")
+    for (let i = 0; i < 3; i++) s.mockInput.pressArrow("left")
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("abc Hello from dictation. def"))
+    s.mockInput.pressEnter()
+    expect(fake.sent.find((r) => r.method === "send")?.params.text).toBe("abc Hello from dictation. def")
+  })
+
+  test("a transcript survives leaving Chat while recording", async () => {
+    const { setup: s, frame, fake } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    s.mockInput.pressKey("2", { meta: true })
+    await frame((x) => x.includes("Your morning edition"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("Transcript ready in Chat."))
+    s.mockInput.pressKey("1", { meta: true })
+    await frame((x) => x.includes("Hello from dictation."))
+    expect(fake.sent.some((r) => r.method === "send")).toBe(false)
+  })
+
+  test("Ctrl+G stops dictation even with an overlay open", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("🎙 REC Ctrl+G"))
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    await s.mockInput.typeText("dictation")
+    await frame((x) => x.includes("Stop dictation"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame(() => store.get().dictation === "idle")
+    s.mockInput.pressEscape()
+    await frame((x) => x.includes("Hello from dictation."))
+  })
+
+  test("the palette offers dictation", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    await s.mockInput.typeText("dictate")
+    await frame((x) => x.includes("Dictate a message"))
+    s.mockInput.pressEnter()
+    await frame(() => store.get().dictation === "recording")
+  })
+
+  test("dictation shows partial text while the user is speaking", async () => {
+    const { setup: s, frame, store } = await mount()
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("Streaming words"))
+    expect(store.get().dictationPartial).toBe("Streaming words")
+    s.mockInput.pressKey("g", { ctrl: true })
+    await frame((x) => x.includes("Hello from dictation."))
+    expect(store.get().dictationPartial).toBe("")
+  })
+
+  test("a dictation failure explains what is missing", async () => {
+    const { setup: s, frame } = await mount(120, 36, { dictationFails: true })
+    await frame((x) => x.includes("🎙 Ctrl+G"))
+    s.mockInput.pressKey("g", { ctrl: true })
+    const f = await frame((x) => x.includes("No microphone recorder found"))
+    expect(f).toContain("arecord")
+    expect(s.captureCharFrame()).toContain("🎙 Ctrl+G")
   })
 
   test("Ctrl+C clears a draft first, then quits", async () => {
@@ -426,6 +546,73 @@ describe("App", () => {
     expect(s.renderer.getSelection()).toBeNull()
   })
 
+  test("releasing a drag copies the selection and keeps it highlighted", async () => {
+    const { setup: s, frame } = await mount()
+    await frame((x) => x.includes("sourdough starter"))
+    const copied: string[] = []
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => {
+      copied.push(text)
+      return true
+    }
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await frame((x) => x.includes("Copied selection"))
+    expect(copied).toHaveLength(1)
+    expect(copied[0]).toContain("sourdough")
+    expect(s.renderer.getSelection()?.getSelectedText()).toBe(copied[0])
+  })
+
+  test("a plain click copies nothing", async () => {
+    const { setup: s, frame } = await mount()
+    await frame((x) => x.includes("sourdough starter"))
+    let calls = 0
+    ;(s.renderer as any).copyToClipboardOSC52 = () => (calls++, true)
+    await s.mockMouse.click(20, 9)
+    await s.renderOnce()
+    await Bun.sleep(30)
+    await s.renderOnce()
+    expect(calls).toBe(0)
+    expect(s.captureCharFrame()).not.toContain("Copied")
+  })
+
+  test("Cmd+C copies the dragged selection when the terminal forwards it", async () => {
+    const { setup: s, frame, store, quit } = await mount(120, 36, {}, { kittyKeyboard: true })
+    await frame((x) => x.includes("sourdough starter"))
+    const copied: string[] = []
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => (copied.push(text), true)
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await frame((x) => x.includes("Copied selection"))
+    const selected = s.renderer.getSelection()!.getSelectedText()
+    s.mockInput.pressKey("c", { super: true })
+    await frame(() => copied.length === 2)
+    expect(copied).toEqual([selected, selected])
+    expect(store.get().overlay).toBeNull()
+    expect(quit()).toBe(false)
+  })
+
+  test("Ctrl+Shift+C copies instead of clearing or quitting", async () => {
+    const { setup: s, frame, quit } = await mount(120, 36, {}, { kittyKeyboard: true })
+    await frame((x) => x.includes("sourdough starter"))
+    const copied: string[] = []
+    ;(s.renderer as any).copyToClipboardOSC52 = (text: string) => (copied.push(text), true)
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await frame((x) => x.includes("Copied selection"))
+    s.mockInput.pressKey("c", { ctrl: true, shift: true })
+    await frame(() => copied.length === 2)
+    expect(copied[1]).toContain("sourdough")
+    expect(quit()).toBe(false)
+  })
+
+  test("a local session copies through the system clipboard without OSC 52", async () => {
+    const written: string[] = []
+    const { setup: s, frame } = await mount(120, 36, {}, {}, fakeHost(written))
+    await frame((x) => x.includes("sourdough starter"))
+    ;(s.renderer as any).copyToClipboardOSC52 = () => false
+    await s.mockMouse.drag(20, 9, 60, 16, 0)
+    await frame((x) => x.includes("Copied selection"))
+    expect(written).toHaveLength(1)
+    expect(written[0]).toContain("sourdough")
+  })
+
   test("the copy picker follows the newest message when history loads late", async () => {
     const { setup: s, frame, store } = await mount()
     await frame((x) => x.includes("Message your Muse"))
@@ -673,5 +860,107 @@ describe("App", () => {
     } finally {
       Date.now = dateNow
     }
+  })
+
+  test("Ctrl+T starts a voice call, and Ctrl+T again hangs up", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("t", { ctrl: true })
+    await frame((x) => x.includes("On call"))
+    expect(store.get().voiceCall).toBe("active")
+    expect(fake.sent.filter((r) => r.method === "voice_call_start")).toHaveLength(1)
+
+    // An event for another attempt is not this call's business.
+    fake.emitEvent("voice_call", { attempt_id: "v0", state: "ended", reason: "hung up" })
+    await s.renderOnce()
+    expect(store.get().voiceCall).toBe("active")
+
+    s.mockInput.pressKey("t", { ctrl: true })
+    // A late "active" must not pull the UI back from hanging up.
+    const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
+    fake.emitEvent("voice_call", { attempt_id: attempt, state: "active" })
+    await s.renderOnce()
+    expect(store.get().voiceCall).toBe("ending")
+    expect(s.captureCharFrame()).not.toContain("Hang up")
+    await frame((x) => x.includes("Call Muse"))
+    expect(store.get().voiceCall).toBe("idle")
+    expect(fake.sent.filter((r) => r.method === "voice_call_stop")).toHaveLength(1)
+  })
+
+  test("a call that can't start says why", async () => {
+    const { setup: s, frame, store } = await mount(120, 36, { voiceCallFails: true })
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("t", { ctrl: true })
+    await frame((x) => x.includes("No microphone recorder found"))
+    expect(store.get().voiceCall).toBe("idle")
+  })
+
+  test("a rejected hang-up returns the call to idle", async () => {
+    const { setup: s, frame, store } = await mount(120, 36, { voiceStopStale: true })
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("t", { ctrl: true })
+    await frame((x) => x.includes("On call"))
+    s.mockInput.pressKey("t", { ctrl: true })
+    await frame((x) => x.includes("Call Muse"))
+    expect(store.get().voiceCall).toBe("idle")
+  })
+
+  test("a call failure reported as an event shows a toast", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("t", { ctrl: true })
+    await frame((x) => x.includes("On call"))
+    const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
+    fake.emitEvent("voice_call", { attempt_id: attempt, state: "error", message: "The call was interrupted: boom" })
+    await frame((x) => x.includes("The call was interrupted: boom"))
+    expect(store.get().voiceCall).toBe("idle")
+  })
+
+  test("a call failure that lost its login asks to sign in", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("t", { ctrl: true })
+    await frame((x) => x.includes("On call"))
+    const attempt = fake.sent.find((r) => r.method === "voice_call_start")!.params.attempt_id
+    fake.emitEvent("voice_call", { attempt_id: attempt, state: "error", message: "Login expired", kind: "auth" })
+    await frame((x) => x.includes("Your muse.ai login expired"))
+    expect(store.get().overlay?.kind).toBe("confirm")
+    expect(store.get().voiceCall).toBe("idle")
+  })
+
+  test("clicking Call Muse starts a call, and clicking Hang up ends it", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    const at = (f: string, text: string) => {
+      const lines = f.split("\n")
+      const y = lines.findIndex((l) => l.includes(text))
+      return [lines[y]!.indexOf(text) + 1, y] as const
+    }
+    const idle = await frame((x) => x.includes("Call Muse"))
+    await s.mockMouse.click(...at(idle, "Call Muse"))
+    const active = await frame((x) => x.includes("On call"))
+    expect(fake.sent.filter((r) => r.method === "voice_call_start")).toHaveLength(1)
+    await s.mockMouse.click(...at(active, "Hang up"))
+    await frame((x) => x.includes("Call Muse"))
+    expect(store.get().voiceCall).toBe("idle")
+    expect(fake.sent.filter((r) => r.method === "voice_call_stop")).toHaveLength(1)
+  })
+
+  test("the palette offers Call Muse, then Hang up during a call", async () => {
+    const { setup: s, frame, store, fake } = await mount()
+    await frame((x) => x.includes("Call Muse"))
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    await s.mockInput.typeText("call muse")
+    await frame((x) => x.includes("Ctrl+T") && x.includes("Call Muse"))
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("On call"))
+    expect(fake.sent.filter((r) => r.method === "voice_call_start")).toHaveLength(1)
+    s.mockInput.pressKey("k", { ctrl: true })
+    await frame((x) => x.includes("Command palette"))
+    await s.mockInput.typeText("hang up")
+    await frame((x) => x.includes("Hang up") && store.get().overlay?.kind === "palette")
+    s.mockInput.pressEnter()
+    await frame((x) => x.includes("Call Muse"))
+    expect(store.get().voiceCall).toBe("idle")
   })
 })

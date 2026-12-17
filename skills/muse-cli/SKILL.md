@@ -31,7 +31,19 @@ overrides). CLI only? Use that same `uv tool install git+...` line, or
 install `muse-cli` from PyPI: it lacks the fork's fixes. Add
 `MUSE_CLI_NO_LAUNCH=1` before `bash` to install without opening the app.
 The command is `muse-cli` (`muse` clashes with Muse Code, don't use it).
-Verify before continuing:
+On Windows, in PowerShell:
+
+```powershell
+$env:MUSE_CLI_NO_LAUNCH = '1'; irm https://raw.githubusercontent.com/ssabv/muse-cli/zh-cn/install.ps1 | iex
+```
+
+The PowerShell installer uses the same zh-cn source, installs Bun for the
+full-screen app, and honors `MUSE_CLI_NO_LAUNCH=1` (or `MUSE_CLI_NO_BUN=1`).
+CLI only? Use `uv tool install git+https://github.com/ssabv/muse-cli.git@zh-cn`
+or `pipx install git+https://github.com/ssabv/muse-cli.git@zh-cn`. Do not
+install this fork from PyPI. Each installer reports the failing step; a shell
+opened before installation may need to be reopened for the command to appear
+on PATH. Verify before continuing:
 
 ```bash
 command -v muse-cli
@@ -422,6 +434,19 @@ commands above; use raw only for methods with no wrapper.
   the details and scope before choosing; changed requests require a new
   selection, and expired requests cannot be answered. A card with no
   choices is not actionable.
+- `Ctrl+T` (or clicking **Call Muse**) calls Muse over ICE-TCP and `Ctrl+T`
+  again hangs up. Starting needs the chat
+  view open with no overlay; hanging up works anywhere. Run
+  `MUSE_CLI_VOICE_COSMOS=0 muse-cli tui` to check the audio path with local
+  loopback. Both modes need the `voice` extra on Python 3.11+: the one-line
+  installers include it, and otherwise the first call installs it before
+  connecting (`pip install 'muse-cli[voice] @ git+https://github.com/ssabv/muse-cli.git@zh-cn'` by hand).
+  macOS uses the default microphone and speaker with built-in echo
+  cancellation (allow microphone access for the terminal); Windows takes the
+  same path but is untested. Cosmos uses temporary echo-cancel devices on
+  compatible Linux setups and
+  falls back to the regular devices when unavailable. Check
+  `~/.config/muse-cli/tui.log` for echo-cancellation setup errors.
 - `send` returns `{"sent": true, "reply": {...}}`, polling history until the
   reply lands (up to `--wait`). If `reply` is missing, the agent was slower
   than the wait: the message still landed, confirm with `history`. The reply
@@ -452,6 +477,13 @@ commands above; use raw only for methods with no wrapper.
 - Running `muse-cli` with no command opens the full-screen app (or the plain
   chat without Bun) and blocks on the terminal. From an agent, always pass an explicit command such as `status` or
   `send`.
+- In `muse-cli tui`, users press `Ctrl+G` (or click the 🎙 in the message box)
+  to dictate, and the same again to stop or cancel. Microphone audio is sent
+  to Voyager for transcription and the final text is inserted for editing.
+  On macOS and Windows it opens the microphone through PortAudio from the
+  `voice` extra, installed on first use, and macOS needs microphone access for
+  the terminal. Linux uses `arecord` (alsa-utils), or PortAudio without it.
+  Dictation errors appear in the TUI.
 - `history` without `--thread` reads the main chat only.
 - `invite` prints "none yet" until the code exists. The code is created
   when the Invite friends sheet is opened in the app, or by `invite

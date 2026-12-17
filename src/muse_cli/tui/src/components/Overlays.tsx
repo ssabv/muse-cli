@@ -29,6 +29,16 @@ export function paletteCommands(ctl: Controller, s: State, width = 120): Cmd[] {
   if (s.view === "chat") {
     cmds.push({ id: "quote", group: "Actions", label: "Quote a message…", hint: "Ctrl+R", run: () => ctl.quoteMessage() })
   }
+  if (s.dictation !== "idle") {
+    cmds.push({ id: "dictate-stop", group: "Actions", label: s.dictation === "recording" ? "Stop dictation" : "Cancel dictation", hint: "Ctrl+G", run: () => ctl.toggleDictation() })
+  } else if (s.view === "chat") {
+    cmds.push({ id: "dictate", group: "Actions", label: "Dictate a message", hint: "Ctrl+G", run: () => ctl.toggleDictation() })
+  }
+  if (s.voiceCall === "connecting" || s.voiceCall === "installing" || s.voiceCall === "active") {
+    cmds.push({ id: "hang-up", group: "Actions", label: "Hang up", hint: "Ctrl+T", run: () => void ctl.stopVoiceCall() })
+  } else if (s.voiceCall === "idle" && s.view === "chat") {
+    cmds.push({ id: "call", group: "Actions", label: "Call Muse", hint: "Ctrl+T", run: () => void ctl.startVoiceCall() })
+  }
   if (sid) {
     const cur = s.sessions.data?.find((x) => x.session_id === sid)
     cmds.push(
@@ -235,8 +245,9 @@ export function CopyMode() {
 
   const copy = (m: (typeof items)[number]) => {
     ctl.setOverlay(null)
-    const ok = copyText(renderer, m.text)
-    ctl.toast(ok ? `Copied ${m.role === "user" ? "your message" : "Muse's reply"}` : "This terminal can't set the clipboard", ok ? "success" : "error")
+    void copyText(renderer, m.text).then((ok) =>
+      ctl.toast(ok ? `Copied ${m.role === "user" ? "your message" : "Muse's reply"}` : "This terminal can't set the clipboard", ok ? "success" : "error"),
+    )
   }
 
   useKeyboard((key) => {
@@ -649,6 +660,7 @@ const HELP: [string, [string, string][]][] = [
       ["Ctrl+B", "show or hide the chat list"],
       ["F1", "this help"],
       ["F2", "review pending approvals"],
+      ["Ctrl+T", "start a voice call with Muse, or hang up (or click Call Muse)"],
       ["Ctrl+C", "clear the message box, or quit when it's empty"],
     ],
   ],
@@ -659,8 +671,10 @@ const HELP: [string, [string, string][]][] = [
       ["Shift+↵  Ctrl+J", "new line"],
       ["/", "commands: /new /rename /feed /login …"],
       ["Ctrl+R", "quote a message with your next reply"],
+      ["Ctrl+G", "dictate, then stop to put the text in the box (or click 🎙)"],
       ["↑ in an empty box", "bring back what you sent"],
       ["PgUp PgDn", "scroll; PgUp at the top loads older messages"],
+      ["drag over text", "copy it to the clipboard"],
       ["Ctrl+Shift+Insert", "copy a message, or the text you dragged over"],
       ["Ctrl+K", "choose Copy a message… if your keyboard has no Insert key"],
       ["click a file", "download it to ~/Downloads/muse"],

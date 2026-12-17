@@ -14,7 +14,7 @@ import struct
 import time
 import zlib
 
-from .bridge import Backend
+from .bridge import Backend, BadRequest, _str
 from .gateway import GatewayError
 
 MAIN = "demo-main"
@@ -657,6 +657,17 @@ class DemoGateway:
         pass
 
 
+class _DemoCall:
+    """A call with nothing behind it: it lasts until the user hangs up."""
+
+    def wait(self, stop):
+        stop.wait(3600)
+        return "hung up"
+
+    def close(self):
+        pass
+
+
 class DemoBackend(Backend):
     demo = True
 
@@ -674,6 +685,7 @@ class DemoBackend(Backend):
         self.wait = 60 / speed
         self.world = World(clock, speed)
         self._state = {"session_id": None, "title": "main chat"}
+        self._dictation_id = None
         # About as long as a real sign-in takes, so the demo starts like the real app.
         self.connect_delay = 1.2 / speed
         super().__init__(emit, clock=clock, connect=self._connect,
@@ -692,3 +704,28 @@ class DemoBackend(Backend):
     def run_login(self):
         print("Reading muse.ai cookies from your browser...")
         print("saved 4 muse.ai cookies (demo mode, nothing was written)")
+
+    def m_dictation_start(self, p):
+        recording_id = _str(p, "recording_id")
+        if self._dictation_id is not None:
+            raise BadRequest("dictation is already recording")
+        self._dictation_id = recording_id
+        self.later("dictation", {"recording_id": recording_id, "state": "recording"})
+        return {"starting": True}
+
+    def m_dictation_stop(self, p):
+        recording_id = _str(p, "recording_id")
+        if p.get("cancel") is True:
+            if recording_id == self._dictation_id:
+                self._dictation_id = None
+            return {"stopping": False}
+        if recording_id != self._dictation_id:
+            raise BadRequest("dictation is not recording")
+        self._dictation_id = None
+        self.later("dictation", {"recording_id": recording_id, "state": "done", "text": "This is a demo transcript."})
+        return {"stopping": True}
+
+    def voice_connect(self, stop):
+        # No microphone or media engine in the demo: the call just connects.
+        time.sleep(0.4)
+        return _DemoCall()

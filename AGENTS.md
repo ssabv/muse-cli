@@ -11,9 +11,8 @@
   shared helpers via `telegram/backend.py` (`deliver`,
   `run_wait`, `session_op`, `status_data`, ...), never the CLI's print paths.
   Tests drive it with fakes in `tests/test_telegram.py`.
-- `pyproject.toml` holds all packaging metadata (hatchling). The version is
-  read from `__version__` in `src/muse_cli/__init__.py`; that is the only
-  place it lives.
+- `pyproject.toml` holds all packaging metadata (hatchling). Keep its static
+  version field in sync with `__version__` in `src/muse_cli/__init__.py`.
 - Maintain the Telegram integration on `ssabv/muse-cli:zh-cn`. `nikships/muse-cli:main`
   is the upstream for merges, and `thoitiettxl-cyber/muse-cli` supplied the original bot.
   Install the `zh-cn` branch explicitly.
@@ -96,6 +95,31 @@
   protocol.
 - `src/muse_cli/update.py`: daily version notice for the `zh-cn` branch and
   `muse-cli update`, which also refreshes an installed skill.
+- `src/muse_cli/bridge.py`: the TUI's backend process: one JSON-lines request
+  per method (`METHODS`), emitting `chat`, `approvals`, `dictation` and
+  `voice_call` events. It also polls approvals and owns the dictation and
+  call sessions.
+- `src/muse_cli/audio.py`: recorder command lines (`arecord`, or `ffmpeg`
+  with ALSA/AVFoundation), starting and terminating one. Shared by dictation
+  and the Linux call path, so keep one implementation.
+- `src/muse_cli/dictation.py`: `Ctrl+G` dictation: Voyager token, the ASR
+  WebSocket, 16 kHz mono PCM in 80 ms frames, and the final transcript. It
+  opens the microphone like a call: `arecord` with the ALSA tools on Linux,
+  otherwise PortAudio (`devices.Input`) resampled from 48 kHz.
+- `src/muse_cli/media.py`: WebRTC audio for calls on aiortc
+  (`Call`, `Session`, `Loopback`, `Echo`), ALSA and PortAudio device paths,
+  and `attach()`, which produces this side's offer.
+- `src/muse_cli/voice_call.py`: Cosmos call signaling: media endpoint, the
+  ULLC JOIN payload (hand-written Thrift), `voice.end_call`, and the
+  `VoiceCall` worker behind the TUI.
+- `src/muse_cli/ice_tcp.py`: ICE-TCP candidates and RFC 4571 framing for the
+  Cosmos media path, patched onto aiortc's transport.
+- `src/muse_cli/extras.py`: installs the `voice` extra into the running
+  environment (pip, or uv for a uv tool) the first time a call needs it. The
+  installers install this fork; calls and dictation install the extra on
+  first use when it is missing.
+- `src/muse_cli/update.py`: daily zh-cn branch update notice and `muse-cli update`,
+  which also refreshes an installed skill.
 - `src/muse_cli/skill.py`: copies the bundled `SKILL.md` to
   `~/.agents/skills/muse-cli` (`MUSE_CLI_SKILLS` overrides the root). The wheel
   carries `skills/muse-cli/SKILL.md` as `muse_cli/SKILL.md` via
@@ -103,18 +127,40 @@
 - `src/muse_cli/routes.json`, `desc0.bin`, `desc1.bin`: the 457 gateway
   methods and the protobuf descriptors for the framing. Generated data, so do
   not hand-edit.
-- `src/muse_cli/__init__.py`: holds `__version__`, the only place the version
-  lives. `pyproject.toml` reads it.
+- `src/muse_cli/__init__.py` and `pyproject.toml`: both define the release
+  version and must be kept in sync.
 - `tests/`: `unittest` tests, no network needed.
-- `scripts/bump_version.py`: release version bump helper.
 - `scripts/extract_routes.py`: regenerates `routes.json`, `desc0.bin` and
   `desc1.bin` from the live web bundle (needs a working login). Run it instead
   of editing those files.
 - `skills/muse-cli/SKILL.md`: the agent skill that `install.sh` copies to
   `~/.agents/skills/muse-cli`.
-- `install.sh`: installs the CLI with `uv tool` plus the skill.
+- `install.sh` and `install.ps1`: one-line installers (curl | bash, and
+  PowerShell irm | iex). Each installs uv, the CLI with `uv tool`, the skill,
+  and Bun when missing. `install.sh` hands off to `install.ps1` in Git Bash.
+  Keep `install.ps1` ASCII and free of `exit` (it runs inside the user's
+  session under `iex`), and keep both minimum Bun versions equal to
+  `MIN_BUN` in `tui.py` (`tests/test_installers.py` checks).
 - `site/`, `firebase.json`, `.firebaserc`: static landing page for Firebase
   Hosting project `muse-cli-web`. No workflow deploys it.
+
+## Development environment
+
+- Run from a checkout: `uv run muse-cli --help`
+- Real commands need a logged-in cookie file at
+  `~/.config/muse-cli/cookies.txt`. Without it they exit with an
+  `auth error`. Use unit tests and `--help` for checks that must not touch the
+  user's account.
+- State lives in `~/.config/muse-cli/` (`config.json`, `cookies.txt`, `tokens.json`,
+  `chat.json`, `chat_history`, `update.json`).
+- Environment variables: `MUSE_VM_ID` (skip VM discovery), `MUSE_NODE_ID`
+  (fixed device id), `MUSE_NO_UPDATE_CHECK=1` (silence the update notice),
+  `MUSE_CLI_SKILLS` (skills root used by `update`, same as `install.sh`),
+  `MUSE_CLI_UI=plain` (bare `muse-cli` opens the plain chat),
+  `MUSE_CLI_TUI_DIR` (run the app from this directory instead of the cache),
+  `MUSE_CLI_DEMO=1` (same as `tui --demo`). The installers also read
+  `MUSE_CLI_NO_LAUNCH=1` (do not open the app) and `MUSE_CLI_NO_BUN=1`
+  (skip Bun).
 
 ## Approvals and auto-approve
 
@@ -183,10 +229,9 @@ on `zh-cn`, and the daily update notice compares the installed version with
 release", "publish a new version", or similar, follow these steps in order.
 Stop and report if any step fails.
 
-1. **Pick the version.** Use the version the user gave. If they didn't give
-   one, propose one using semantic versioning (patch for fixes, minor for
-   new features or behavior changes, major for breaking CLI changes) and
-   confirm it with them. Check it is unused:
+1. **Pick the version.** Use the `0.6.1+zh.N` scheme: increment `N` for each
+   zh-cn release unless the user directs a different base version. Confirm the
+   version with the user, then check whether an optional tag is unused:
 
    ```bash
    git fetch --tags github
@@ -206,9 +251,8 @@ Stop and report if any step fails.
    (`git status -sb`). Git author identity must already be configured; never
    set it yourself.
 
-3. **Bump the version** in `src/muse_cli/__init__.py` and any other file that
-   explicitly defines it. `pyproject.toml` reads it from `__init__.py`
-   (`dynamic = ["version"]`), so do not add a duplicate version there.
+3. **Bump the version** in both `src/muse_cli/__init__.py` and the static
+   `version` field in `pyproject.toml`.
 
 4. **Test locally** (no CI will do it for you):
 

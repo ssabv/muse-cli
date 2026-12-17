@@ -47,9 +47,12 @@ export type Overlay =
 export type BootPhase = "starting" | "connecting" | "auth" | "ready" | "fatal"
 
 export type Pending = { key: string; text: string; at_ms: number; failed?: boolean; reply_to?: string | null }
+export type DictationState = "idle" | "starting" | "recording" | "stopping"
 
 /** A message the next send replies to; its preview text comes from `messages`. */
 export type Quote = { id: string; role: "user" | "assistant" }
+
+export type VoiceCallState = "idle" | "connecting" | "installing" | "active" | "ending"
 
 export type State = {
   phase: BootPhase
@@ -68,8 +71,15 @@ export type State = {
   thinkingSince: number | null
   awaiting: boolean
   pending: Pending[]
+  dictation: DictationState
+  /** The latest non-final transcript while the user is speaking. */
+  dictationPartial: string
+  /** Final text waiting for the message box, which only exists in Chat. */
+  dictationDraft: string | null
   /** The message the next send will quote, shown above the message box. */
   quote: Quote | null
+  /** A voice call with Muse; the bridge owns the media session. */
+  voiceCall: VoiceCallState
   view: View
   focus: "composer" | "sidebar" | "list"
   /** null shows the rail in wide chats only; Ctrl+B pins it open or shut. */
@@ -119,7 +129,11 @@ export function initialState(): State {
     thinkingSince: null,
     awaiting: false,
     pending: [],
+    dictation: "idle",
+    dictationPartial: "",
+    dictationDraft: null,
     quote: null,
+    voiceCall: "idle",
     view: "chat",
     focus: "composer",
     sidebarOpen: null,

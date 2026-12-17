@@ -1,6 +1,6 @@
 import { Bridge, BridgeError } from "./bridge"
 import { sortTasks } from "./format"
-import type { Approval, ApprovalOption, Chat, Message, Task, TaskRun } from "./protocol"
+import type { Approval, ApprovalOption, Chat, Events, Message, Task, TaskRun } from "./protocol"
 import { Store, VIEWS, mergeMessages, type DetailBody, type Overlay, type Quote, type State, type Toast, type View } from "./store"
 
 const HISTORY = 60
@@ -25,6 +25,9 @@ function sameApproval(a: Approval, b: Approval) {
 export class Controller {
   private toastId = 1
   private unsubs: (() => void)[] = []
+  private recordingId: string | null = null
+  private dictationTimer?: ReturnType<typeof setTimeout>
+  private voiceAttempt: string | null = null
   onQuit: () => void = () => {}
 
   constructor(
@@ -68,6 +71,34 @@ export class Controller {
         this.store.set({ awaiting: false, thinkingSince: null, draft: null })
         if (!d.replied && !hadDraft) this.toast("No reply yet. Your Muse may answer later; it will show up here.", "info")
       }),
+      b.on("dictation", (d) => {
+        if (d.recording_id !== this.recordingId) return
+        if (d.state === "installing") {
+          this.toast("Installing voice support for dictation…", "info")
+          return
+        }
+        if (d.state === "recording") {
+          if (this.s.dictation === "starting") this.store.set({ dictation: "recording" })
+          return
+        }
+        if (d.state === "partial") {
+          this.store.set({ dictationPartial: d.text })
+          return
+        }
+        this.resetDictation()
+        if (d.state === "error") {
+          if (d.kind === "auth") this.askLogin()
+          this.toast(d.message, "error")
+          return
+        }
+        const text = d.text.trim()
+        if (!text) {
+          this.toast("Didn't catch any speech.", "info")
+          return
+        }
+        this.store.set({ dictationDraft: text })
+        if (this.s.view !== "chat") this.toast("Transcript ready in Chat.", "info")
+      }),
       b.on("unread", (d: any) => {
         const n = countUnread(d)
         if (n === null) return
@@ -81,8 +112,10 @@ export class Controller {
         // Pop the picker for a new request, but don't fight someone who closed it.
         this.applyApprovals(pending, true)
       }),
+      b.on("voice_call", (d) => this.onVoiceCall(d)),
       b.on("log", (d) => this.toast(d.text, d.level === "error" ? "error" : "info")),
       b.on("exit", () => {
+        this.resetDictation()
         this.store.set({ phase: "fatal", phaseDetail: "The muse-cli bridge stopped. See ~/.config/muse-cli/tui.log." })
       }),
     )
@@ -237,6 +270,66 @@ export class Controller {
     }
   }
 
+  async startVoiceCall() {
+    if (this.s.voiceCall !== "idle") return
+    const attempt = `v${Date.now()}`
+    this.voiceAttempt = attempt
+    this.store.set({ voiceCall: "connecting" })
+    try {
+      await this.bridge.request("voice_call_start", { attempt_id: attempt }, 60_000)
+    } catch (e) {
+      if (e instanceof BridgeError && e.kind === "timeout") {
+        if (this.voiceAttempt === attempt) void this.stopVoiceCall()
+      } else {
+        this.endVoiceCall(attempt)
+      }
+      if (e instanceof BridgeError && e.kind === "auth") this.askLogin()
+      this.toast(errText(e), "error")
+    }
+  }
+
+  async stopVoiceCall() {
+    if (this.s.voiceCall === "idle" || this.s.voiceCall === "ending") return
+    const attempt = this.voiceAttempt
+    if (!attempt) return
+    const before = this.s.voiceCall
+    this.store.set({ voiceCall: "ending" })
+    try {
+      const r = await this.bridge.request("voice_call_stop", { attempt_id: attempt }, 15_000)
+      // The call may have ended on its own while the request was in flight.
+      if (!r.stopping) this.endVoiceCall(attempt)
+    } catch (e) {
+      if (this.voiceAttempt !== attempt) return
+      if (e instanceof BridgeError && e.kind === "bad_request") {
+        this.endVoiceCall(attempt)
+        return
+      }
+      // Keep the attempt: the call may still be running, and only it can stop it.
+      if (this.store.get().voiceCall === "ending") this.store.set({ voiceCall: before })
+      this.toast(errText(e), "error")
+    }
+  }
+
+  private endVoiceCall(attempt: string | null) {
+    if (attempt !== this.voiceAttempt) return
+    this.voiceAttempt = null
+    this.store.set({ voiceCall: "idle" })
+  }
+
+  private onVoiceCall(d: Events["voice_call"]) {
+    if (d.attempt_id !== this.voiceAttempt) return
+    if (d.state === "connecting" || d.state === "installing" || d.state === "active") {
+      // A hang-up already in flight wins: don't flip back to "On call".
+      if (this.s.voiceCall !== "ending") this.store.set({ voiceCall: d.state })
+      return
+    }
+    this.endVoiceCall(d.attempt_id)
+    if (d.state === "error") {
+      if (d.kind === "auth") this.askLogin()
+      this.toast(d.message || "The call failed.", "error")
+    } else if (d.state === "ended" && d.reason && d.reason !== "hung up") this.toast(`Call ended: ${d.reason}.`, "info")
+  }
+
   /** Send a message; `replyTo` names the message it quotes, if any. */
   send(raw: string, replyTo: string | null = null) {
     return this.sendMessage(raw, replyTo, false)
@@ -271,6 +364,55 @@ export class Controller {
         await this.openChat({ session_id: null, title: "main chat" })
       } else this.toast(`Not sent: ${errText(e)}`, "error")
     }
+  }
+
+  /** The mic button and Ctrl+G: start in Chat, or stop and cancel from anywhere. */
+  toggleDictation() {
+    if (this.s.dictation !== "idle") return void this.stopDictation()
+    if (this.s.view === "chat") void this.startDictation()
+  }
+
+  async startDictation() {
+    if (this.s.dictation !== "idle") return
+    const id = this.recordingId = crypto.randomUUID()
+    this.store.set({ dictation: "starting", dictationPartial: "" })
+    try {
+      await this.bridge.request("dictation_start", { recording_id: id }, 15_000)
+    } catch (e) {
+      if (this.recordingId !== id) return
+      this.cancelDictation(id)
+      this.toast(errText(e), "error")
+    }
+  }
+
+  async stopDictation() {
+    const id = this.recordingId
+    if (!id) return
+    if (this.s.dictation !== "recording") return this.cancelDictation(id)
+    this.store.set({ dictation: "stopping" })
+    try {
+      await this.bridge.request("dictation_stop", { recording_id: id }, 15_000)
+      if (this.recordingId !== id) return
+      this.dictationTimer = setTimeout(() => {
+        this.cancelDictation(id)
+        this.toast("No transcript came back. Try again.", "error")
+      }, 35_000)
+    } catch (e) {
+      if (this.recordingId !== id) return
+      this.cancelDictation(id)
+      this.toast(errText(e), "error")
+    }
+  }
+
+  private resetDictation() {
+    clearTimeout(this.dictationTimer)
+    this.recordingId = null
+    this.store.set({ dictation: "idle", dictationPartial: "" })
+  }
+
+  private cancelDictation(id: string) {
+    this.resetDictation()
+    void this.bridge.request("dictation_stop", { recording_id: id, cancel: true }, 15_000).catch(() => {})
   }
 
   private applyApprovals(pending: Approval[], autoOpen = false) {
@@ -585,6 +727,7 @@ export class Controller {
   }
 
   dispose() {
+    clearTimeout(this.dictationTimer)
     for (const u of this.unsubs) u()
   }
 }

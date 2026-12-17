@@ -48,13 +48,16 @@ class _Waiter:
 
 
 class _Request:
-    __slots__ = ("run", "replace_key", "replaceable", "retries", "enqueued", "waiters")
+    __slots__ = ("run", "replace_key", "replaceable", "retries", "retry_transient",
+                 "enqueued", "waiters")
 
-    def __init__(self, run, replace_key, replaceable, retries, enqueued, waiter):
+    def __init__(self, run, replace_key, replaceable, retries, retry_transient, enqueued,
+                 waiter):
         self.run = run
         self.replace_key = replace_key
         self.replaceable = replaceable
         self.retries = retries
+        self.retry_transient = retry_transient
         self.enqueued = enqueued
         self.waiters = [waiter]
 
@@ -90,7 +93,8 @@ class SynchronousThrottler:
     def _lane_key(chat_id):
         return "<no-chat>" if chat_id is None else str(chat_id)
 
-    def execute(self, chat_id, run, *, replaceable=False, replace_key=None, retries=None):
+    def execute(self, chat_id, run, *, replaceable=False, replace_key=None, retries=None,
+                retry_transient=True):
         """Schedule RUN and return its result, or raise its failure to caller."""
         lane_key = self._lane_key(chat_id)
         now = self.clock()
@@ -98,7 +102,8 @@ class SynchronousThrottler:
         if lane_key in active:
             # A callback may synchronously re-enter the API. Inline it rather
             # than queueing behind the current request and deadlocking itself.
-            return self._run_with_retries(run, now, self.retries if retries is None else retries)
+            return self._run_with_retries(
+                run, now, self.retries if retries is None else retries, retry_transient)
 
         waiter = _Waiter()
         with self._lock:
@@ -110,12 +115,13 @@ class SynchronousThrottler:
                         request = queued
                         request.run = run
                         request.retries = self.retries if retries is None else max(0, int(retries))
+                        request.retry_transient = bool(retry_transient)
                         request.waiters.append(waiter)
                         break
             if request is None:
                 request = _Request(run, replace_key, replaceable,
-                                   self.retries if retries is None else max(0, int(retries)), now,
-                                   waiter)
+                                   self.retries if retries is None else max(0, int(retries)),
+                                   bool(retry_transient), now, waiter)
                 lane.queue.append(request)
             runner = not lane.running
             if runner:
@@ -142,7 +148,8 @@ class SynchronousThrottler:
                         return
                     request = lane.queue.popleft()
                 try:
-                    result = self._run_with_retries(request.run, request.enqueued, request.retries)
+                    result = self._run_with_retries(request.run, request.enqueued,
+                                                    request.retries, request.retry_transient)
                 except BaseException as error:  # settle all coalesced callers
                     for waiter in request.waiters:
                         waiter.error = error
@@ -198,7 +205,7 @@ class SynchronousThrottler:
         log.info("Telegram rate limit: all chats wait %.1fs (retry_after=%s)",
                  remaining, getattr(error, "retry_after", None))
 
-    def _run_with_retries(self, run, started, retries):
+    def _run_with_retries(self, run, started, retries, retry_transient=True):
         retry = 0
         while True:
             self._wait_for_gate(started)
@@ -217,7 +224,8 @@ class SynchronousThrottler:
                 # Retry definite server errors and connection failures, but do
                 # not replay a caller whose HTTP worker simply timed out: its
                 # send may already have reached Telegram.
-                if (category == "retryable" and not isinstance(error, TimeoutError)
+                if (retry_transient and category == "retryable"
+                        and not isinstance(error, TimeoutError)
                         and retry < retries):
                     retry += 1
                     delay = min(0.25 * (2 ** (retry - 1)), 2.0)

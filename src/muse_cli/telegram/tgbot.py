@@ -67,7 +67,6 @@ MONITOR_RECHECK = 30          # idle history recheck: catches status flips after
 BACKGROUND_SWEEP = 45         # independent timer: catches replies between turns
 BACKGROUND_SWEEP_LIMIT = 120  # history depth for the independent sweep
 STATUS_GRACE = 30             # text unchanged this long without completed status still delivers
-MEDIA_WAIT_TOTAL = 300        # shared budget for all of one turn's live-media jobs
 MEDIA_FETCH_WAIT = 120        # bound on waiting for one prefetched media download
 CLAIM_CHAIN_MAX = 3           # claim takeovers followed before taking over anyway
 QUEUE_RECHECK = 8            # a new message waits this long for a re-checked turn to end
@@ -346,8 +345,6 @@ class Turn:
         # Media sent live is deduplicated against the turn-end history sweep.
         self.live_seen = set()     # paths seen in delta.presentation
         self.live_order = []       # paths sent live, in order
-        self.media_jobs = []
-        self._media_exec = None
         self.main_events = threading.Event()   # the turn's own subscription is delivering
         self._part_keys = {}     # alternate message id -> canonical parts key (see _part_key)
         self.live_sent_keys = set()  # parts keys already sent to Telegram
@@ -396,28 +393,6 @@ class Turn:
         for i in ids:
             self._part_keys[i] = canon
         return canon
-
-    def media_exec(self):
-        if self._media_exec is None:
-            from concurrent.futures import ThreadPoolExecutor
-            self._media_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tg-media")
-        return self._media_exec
-
-    def wait_media(self, timeout=MEDIA_WAIT_TOTAL):
-        """Block until every live file of this turn went out (or failed).
-
-        TIMEOUT is one shared budget for all jobs, not per job: six stuck
-        downloads used to hold finish_turn for up to 1800 s."""
-        deadline = time.monotonic() + timeout
-        for f in list(self.media_jobs):
-            try:
-                f.result(timeout=max(0.0, deadline - time.monotonic()))
-            except Exception as e:  # noqa: BLE001
-                log.warning("live media: %s", e)
-            if time.monotonic() >= deadline:
-                break
-        if self._media_exec is not None:
-            self._media_exec.shutdown(wait=False)
 
     def take_recheck(self):
         """run_wait polls this: True once after someone asked to re-check the server."""
@@ -653,6 +628,9 @@ class Bot:
         self._auth_notice_sending = None
         self._auth_recovered_during_notice = False
         self.delivery_locks = {}   # chat_id -> lock; replies and status changes serialize
+        self.media_send_queues = {}  # chat_id -> FIFO of media jobs
+        self.media_send_active = set()
+        self._pending_media = set()  # claims reserved but not actually delivered
         self.muse = muse or Muse()
         self.muse.on_auth_error = self.auth_problem
         self.muse.on_auth_ok = self.auth_ok
@@ -671,6 +649,8 @@ class Bot:
         self.workers = {}
         from concurrent.futures import ThreadPoolExecutor
         self.media_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tg-dl")  # concurrent downloads
+        self.media_send_pool = (None if sync else ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="tg-media-send"))
         self.login_request = None   # (profile, monotonic deadline) in the owner’s private chat
         self.claimed = set()       # approval ids already being decided
         self.decided_approvals = {}  # approval_id -> decision, decided in this process
@@ -1102,8 +1082,10 @@ class Bot:
                 f"{r.get('path')}")
 
     def media_sent(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
-        return (self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
-                in self.state.get("sent_media", []))
+        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
+        with self.lock:
+            return (key in self.state.get("sent_media", [])
+                    and key not in self._pending_media)
 
     def claim_media_failure_notice(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
         key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
@@ -1136,6 +1118,7 @@ class Bot:
             if key in sent:
                 return False
             sent.append(key)
+            self._pending_media.add(key)
             del sent[:-500]
             self.save_state()
         return True
@@ -1150,9 +1133,15 @@ class Bot:
         key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
         with self.lock:
             sent = self.state.setdefault("sent_media", [])
+            self._pending_media.discard(key)
             if key in sent:
                 sent.remove(key)
                 self.save_state()
+
+    def complete_media(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
+        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
+        with self.lock:
+            self._pending_media.discard(key)
 
     def prefetch(self, r, muse=None):
         """Start downloading R now (concurrently); returns a future of its bytes."""
@@ -1162,6 +1151,47 @@ class Bot:
             f.set_result(None)
             return f
         return self.media_pool.submit(self._timed_download, r, muse)
+
+    def _queue_media_job(self, chat_id, fn):
+        """Run media jobs FIFO per chat without holding up text delivery."""
+        if self.sync:
+            return fn()
+        with self.lock:
+            queue = self.media_send_queues.setdefault(chat_id, collections.deque())
+            queue.append(fn)
+            if chat_id in self.media_send_active:
+                return None
+            self.media_send_active.add(chat_id)
+        try:
+            self.media_send_pool.submit(self._drain_media_jobs, chat_id)
+        except Exception:
+            with self.lock:
+                self.media_send_active.discard(chat_id)
+            raise
+
+    def _drain_media_jobs(self, chat_id):
+        while True:
+            with self.lock:
+                queue = self.media_send_queues.get(chat_id)
+                if not queue:
+                    self.media_send_queues.pop(chat_id, None)
+                    self.media_send_active.discard(chat_id)
+                    return
+                job = queue.popleft()
+            try:
+                job()
+            except Exception as e:  # noqa: BLE001 - a failed file must not stop later jobs
+                log.warning("media worker failed chat=%s: %s", chat_id, e)
+
+    def _queue_send_media(self, chat_id, session_id, seq, resource, *, on_complete=None,
+                          **kwargs):
+        def send():
+            self.send_media(chat_id, session_id, seq, resource, **kwargs)
+            if on_complete and self.media_sent(
+                    chat_id, session_id, seq, resource, kwargs.get("profile"),
+                    kwargs.get("turn_seq")):
+                on_complete()
+        return self._queue_media_job(chat_id, send)
 
     def _timed_download(self, r, muse=None):
         t0 = time.monotonic()
@@ -1181,8 +1211,13 @@ class Bot:
         caption = (prefix + label).strip() or None
         what = label or name
         if (r.get("byte_len") or 0) > UPLOAD_LIMIT:
-            self.send(chat_id, f"📎 {esc(prefix)}<b>{esc(what)}</b> 的大小为 {r['byte_len'] // (1024 * 1024)} MB，"
-                               f"超过 Telegram 的大小限制，可用 <code>muse-cli download</code> 下载。")
+            try:
+                self.send(chat_id, f"📎 {esc(prefix)}<b>{esc(what)}</b> 的大小为 {r['byte_len'] // (1024 * 1024)} MB，"
+                                   f"超过 Telegram 的大小限制，可用 <code>muse-cli download</code> 下载。")
+            except Exception:
+                self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
+                raise
+            self.complete_media(chat_id, session_id, seq, r, profile, turn_seq)
             return True
         t0 = time.monotonic()
         try:
@@ -1211,6 +1246,7 @@ class Bot:
         t2 = time.monotonic()
         try:
             self.send_doc(chat_id, name, data, caption=caption, mime=r.get("mime"))
+            self.complete_media(chat_id, session_id, seq, r, profile, turn_seq)
             self.clear_media_failure_notice(chat_id, session_id, seq, r, profile, turn_seq)
             log.info("media sent chat=%s seq=%s kind=%s bytes=%d download=%.2f wait=%.2f upload=%.2f",
                      chat_id, seq, file_kind(name, r.get("mime"), len(data)), len(data),
@@ -1227,8 +1263,7 @@ class Bot:
     # -- media shown during a turn: sent the moment it appears ---------------------
     def live_media(self, turn, ev):
         """A delta.presentation arrived (subscription thread): start the download
-        now and queue the send on the turn's media worker (one per turn, so the
-        file order is Muse's)."""
+        now and queue the send on its chat's media worker, preserving file order."""
         for r in backend.event_resources(ev):
             path = r["path"]
             with turn.lock:
@@ -1243,10 +1278,9 @@ class Bot:
             turn.timing.mark("media_claimed")
             fut = self.prefetch(r, turn.muse)
             seq = _payload(ev).get("chat_event_seq")
-            if self.sync:
-                self._send_live(turn, r, fut, seq)
-            else:
-                turn.media_jobs.append(turn.media_exec().submit(self._send_live, turn, r, fut, seq))
+            self._queue_media_job(turn.chat_id,
+                                  lambda turn=turn, r=r, fut=fut, seq=seq:
+                                  self._send_live(turn, r, fut, seq))
 
     def _send_live(self, turn, r, fut, seq=None):
         """A file Muse showed mid-turn: send it now as its own message.
@@ -1259,16 +1293,20 @@ class Bot:
                 fut.result(timeout=MEDIA_FETCH_WAIT)  # bytes first, then the chat
             except Exception:     # noqa: BLE001 - send_media reports it
                 pass
-        with self._delivery_lock(chat_id):
-            self.status_drop(chat_id, "⬆️")
-            try:
-                self.send_media(chat_id, turn.session_id, seq, r, fetched=fut, claimed=True,
-                                muse=turn.muse, profile=turn.profile,
-                                turn_seq=self.media_turn_of(turn.session_id, seq,
-                                                            turn.user_seq))
-                turn.timing.mark("media_sent")
-            finally:
-                if not turn.finished:
+        delivery_lock = self._delivery_lock(chat_id)
+        with delivery_lock:
+            if self.status_owner(turn):
+                self.status_drop(chat_id, "⬆️")
+        try:
+            self.send_media(chat_id, turn.session_id, seq, r, fetched=fut, claimed=True,
+                            muse=turn.muse, profile=turn.profile,
+                            turn_seq=self.media_turn_of(turn.session_id, seq,
+                                                        turn.user_seq))
+            turn.timing.mark("media_sent")
+        finally:
+            with delivery_lock:
+                newest = self.newest_turn(chat_id)
+                if not turn.finished and newest in (None, turn):
                     self.status_create(turn)
 
     def send_doc_or_text(self, chat_id, name, text, caption=None, markup=None, html="md",
@@ -1735,7 +1773,6 @@ class Bot:
         turn.finish()
         turn.delivering = True
         try:
-            turn.wait_media()
             delivery_lock = self._delivery_lock(turn.chat_id)
             with delivery_lock:
                 try:
@@ -1825,7 +1862,6 @@ class Bot:
         turn.finish()
         turn.delivering = True   # busy while queued on the lock too, not just sending
         try:
-            turn.wait_media()
             delivery_lock = self._delivery_lock(turn.chat_id)
             with delivery_lock:
                 try:
@@ -2201,9 +2237,13 @@ class Bot:
                     markup if last else None, reply_stem, seq)
                 continue
             q, r = seq, val
-            self.send_media(chat_id, turn.session_id, q, r, muse=turn.muse,
-                            profile=turn.profile,
-                            turn_seq=self.media_turn_of(turn.session_id, q, turn.user_seq))
+            turn_seq = self.media_turn_of(turn.session_id, q, turn.user_seq)
+            self._queue_send_media(
+                chat_id, turn.session_id, q, r, muse=turn.muse, profile=turn.profile,
+                turn_seq=turn_seq,
+                on_complete=lambda q=q, r=r, turn_seq=turn_seq: self.mark_ledger_sent(
+                    turn.session_id, q, chat_id=chat_id, profile=turn.profile,
+                    complete=True))
             if last and (tail or markup):
                 put(tail or "⬆️", markup)
 
@@ -3383,19 +3423,30 @@ class Bot:
         def turn_of(seq):
             earlier = [u for u in user_seqs if u < seq]
             return earlier[-1] if earlier else seq
+
+        def mark_media_delivered(chat_id, seq, resource, turn_seq, resources):
+            if not self.media_sent(chat_id, session_id, seq, resource, turn_seq=turn_seq):
+                return
+            self.mark_ledger_sent(session_id, seq, chat_id=chat_id,
+                                  chunk=f"media:{resource.get('path')}", complete=False)
+            if all(self.media_sent(chat_id, session_id, seq, item, turn_seq=turn_seq)
+                   for item in resources):
+                self.mark_ledger_sent(session_id, seq, chat_id=chat_id, complete=True)
+
         for seq, _o, kind, val in items:
             for chat_id in targets:
                 if self.ledger_sent(session_id, seq, chat_id=chat_id):
                     continue
                 here = self.chat_state(chat_id)["session_id"] == session_id
                 if kind == "media":
-                    self.send_media(chat_id, session_id, seq, val,
-                                    prefix="" if here else f"Muse · {title}: ",
-                                    turn_seq=turn_of(seq))
-                    if self.media_sent(chat_id, session_id, seq, val,
-                                       turn_seq=turn_of(seq)):
-                        self.mark_ledger_sent(session_id, seq, chat_id=chat_id,
-                                              chunk=f"media:{val.get('path')}", complete=False)
+                    turn_seq = turn_of(seq)
+                    resources = tuple(media_by_seq[seq])
+                    self._queue_send_media(
+                        chat_id, session_id, seq, val,
+                        prefix="" if here else f"Muse · {title}: ", turn_seq=turn_seq,
+                        on_complete=lambda chat_id=chat_id, seq=seq, val=val,
+                        turn_seq=turn_seq, resources=resources: mark_media_delivered(
+                            chat_id, seq, val, turn_seq, resources))
                     continue
                 text = clean_text(ev_text(val))
                 markup = None if here else keyboard([[button("打开此聊天",

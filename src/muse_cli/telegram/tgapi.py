@@ -142,8 +142,9 @@ class TelegramAPI:
         body, ctype = multipart({k: v for k, v in fields.items() if v is not None},
                                 kind, filename, data)
         return self.throttler.execute(
-            chat_id,
+            ("upload", chat_id),
             lambda: self._post(method, 120, data=body, headers={"Content-Type": ctype}),
+            retry_transient=False,
         )
 
     def download(self, file_id, limit=DOWNLOAD_LIMIT):

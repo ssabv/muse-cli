@@ -498,6 +498,80 @@ def test_bad_token_rejected():
         TelegramAPI("not-a-token")
 
 
+def test_send_file_does_not_block_same_chat_text_request():
+    import concurrent.futures
+    import threading
+
+    upload_started, release_upload, text_sent = (threading.Event() for _ in range(3))
+
+    class Response:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"ok": True, "result": {"message_id": 1}}
+
+    class Session:
+        def post(self, url, **_kwargs):
+            if url.endswith("/sendDocument"):
+                upload_started.set()
+                assert release_upload.wait(5)
+            elif url.endswith("/sendMessage"):
+                text_sent.set()
+            return Response()
+
+    api = TelegramAPI(TOKEN, session=Session())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        upload = pool.submit(api.send_file, OWNER, "large.apk", b"file")
+        assert upload_started.wait(1)
+        text = pool.submit(api.call, "sendMessage", chat_id=OWNER, text="still responsive")
+        try:
+            assert text_sent.wait(1)
+        finally:
+            release_upload.set()
+        assert upload.result(timeout=1)["message_id"] == 1
+        assert text.result(timeout=1)["message_id"] == 1
+
+
+def test_send_file_transport_timeout_is_not_retried():
+    attempts = []
+
+    class Session:
+        def post(self, _url, **_kwargs):
+            attempts.append(1)
+            raise TimeoutError("upload timed out")
+
+    api = TelegramAPI(TOKEN, session=Session())
+    with pytest.raises(ConnectionError):
+        api.send_file(OWNER, "large.apk", b"file")
+    assert len(attempts) == 1
+
+
+def test_send_file_still_retries_rate_limits():
+    attempts = []
+
+    class Response:
+        def __init__(self, limited):
+            self.status_code = 429 if limited else 200
+            self.text = ""
+            self.limited = limited
+
+        def json(self):
+            if self.limited:
+                return {"ok": False, "error_code": 429, "description": "Too Many Requests",
+                        "parameters": {"retry_after": 0.001}}
+            return {"ok": True, "result": {"message_id": 1}}
+
+    class Session:
+        def post(self, _url, **_kwargs):
+            attempts.append(1)
+            return Response(len(attempts) == 1)
+
+    api = TelegramAPI(TOKEN, session=Session())
+    assert api.send_file(OWNER, "large.apk", b"file")["message_id"] == 1
+    assert len(attempts) == 2
+
+
 # -- message -> Muse -> permanent reply ------------------------------------------------------
 def test_message_delivers_permanent_reply_and_marks_ledger(env):
     env.bot.handle_update(msg("reply with pong"))
@@ -2240,6 +2314,60 @@ def test_photo_sent_between_texts_order(env):
     env.s.script = image_turn_script(env)
     env.bot.handle_update(msg("duck"))
     assert order == ["before", "photo", "after"]
+
+
+def test_blocked_media_does_not_block_final_reply_poll_or_next_turn(env):
+    import threading
+
+    bot = tgbot.Bot(env.tg, muse=tgbot.Muse(connector=env.s.connect), sync=False)
+    bot.edit_interval = 0
+    upload_started, release_upload, upload_finished = (threading.Event() for _ in range(3))
+    first_reply, second_reply = threading.Event(), threading.Event()
+    orig_send_file, orig_call = env.tg.send_file, env.tg.call
+
+    def blocked_send_file(*args, **kwargs):
+        upload_started.set()
+        assert release_upload.wait(5)
+        result = orig_send_file(*args, **kwargs)
+        upload_finished.set()
+        return result
+
+    def observed_call(method, **params):
+        result = orig_call(method, **params)
+        if method == "sendMessage":
+            if params.get("text") == "first answer":
+                first_reply.set()
+            elif params.get("text") == "second answer":
+                second_reply.set()
+        return result
+
+    env.tg.send_file, env.tg.call = blocked_send_file, observed_call
+    subscriptions = []
+
+    def script(sid):
+        subscriptions.append(sid)
+        if len(subscriptions) == 1:
+            def first_turn():
+                presentation(env.s, sid)
+                env.s.add(sid, "message.assistant", "first answer")
+            return [ts("completed"), ts("running"), first_turn, ts("completed")]
+
+        def second_turn():
+            env.s.add(sid, "message.assistant", "second answer")
+        return [ts("completed"), ts("running"), second_turn, ts("completed")]
+
+    env.s.script = script
+    try:
+        bot.handle_update(msg("first"))
+        assert upload_started.wait(1)
+        assert bot.poll_once(0) == (0, 0)
+        assert first_reply.wait(1)
+
+        bot.handle_update(msg("second"))
+        assert second_reply.wait(1)
+    finally:
+        release_upload.set()
+    assert upload_finished.wait(1)
 
 
 def test_image_only_turn_and_question_buttons_after_it(env):

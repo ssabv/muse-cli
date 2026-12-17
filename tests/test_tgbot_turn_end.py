@@ -171,20 +171,23 @@ def test_await_claim_churn_is_capped(env):
         t.join(2)
 
 
-def test_wait_media_total_budget_bounds_all_jobs():
-    """wait_media's budget is shared across jobs: three stuck downloads end
-    in ~the budget, not 3x the per-job timeout."""
-    turn = _turn(None)
-    gate = threading.Event()
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+def test_background_media_job_does_not_block_text_delivery(env):
+    bot = tgbot.Bot(env.tg, muse=tgbot.Muse(connector=env.s.connect), sync=False)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def blocked_media():
+        entered.set()
+        assert release.wait(5)
+        finished.set()
+
+    bot._queue_media_job(OWNER, blocked_media)
     try:
-        turn.media_jobs = [ex.submit(gate.wait) for _ in range(3)]
-        t0 = time.monotonic()
-        turn.wait_media(timeout=0.3)
-        assert time.monotonic() - t0 < 0.6
+        assert entered.wait(1)
+        bot.send(OWNER, "text remains responsive", html=False)
+        assert "text remains responsive" in env.tg.texts()
     finally:
-        gate.set()
-        ex.shutdown(wait=True)
+        release.set()
+    assert finished.wait(1)
 
 
 def test_send_media_failure_releases_claim_for_retry(env):

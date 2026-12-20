@@ -59,6 +59,7 @@ WATCH_FLUSH = 3.0            # /watch batches events at most this often
 CHATS_PAGE = 8
 MAX_FILES_PER_TURN = 6
 MAIN = "main"                # state key for the main chat (session_id None)
+MAIN_TITLE_PLACEHOLDERS = frozenset(("主聊天", "Main", "主对话", "主对话（General）", "General"))
 WATCHDOG = 20                # a turn with no live record this long is re-checked on the server
 MONITOR_WATCHDOG = 60         # a monitor with no scoped progress this long resubscribes + checks history
 MONITOR_IDLE = 60             # monitor subscribe: no record this long ends the stream
@@ -105,6 +106,13 @@ def _thread_params(thread_id):
 
 def _valid_side_thread_id(thread_id: object) -> bool:
     return (isinstance(thread_id, int) and not isinstance(thread_id, bool) and thread_id > 1)
+
+
+def _saved_side_title(value, thread_id):
+    title = str(value or "").strip()
+    if not title or title in MAIN_TITLE_PLACEHOLDERS or title == f"话题 {thread_id}":
+        return ""
+    return title
 
 
 # -- files ------------------------------------------------------------------------
@@ -869,8 +877,9 @@ class Bot:
                 return {**topic, "thread_id": thread_id}
             summary = " ".join(str(first_text or "").split())[:80].strip()
             topic_title = str(topic.get("telegram_title") or "").strip()
+            legacy_title = _saved_side_title(topic.get("title"), thread_id)
             title = (summary or topic_title or f"话题 {thread_id}") if force_new else (
-                topic_title or str(topic.get("title") or "").strip())
+                topic_title or legacy_title)
             if not title or title == f"话题 {thread_id}":
                 title = summary or f"话题 {thread_id}"
             try:
@@ -3646,18 +3655,30 @@ class Bot:
     def monitored_sessions(self):
         with self.lock:
             topics = self.state.get("topic_chats", {}).get(self.profile, {})
-            topic_sessions = {topic.get("session_id") for entries in topics.values()
-                              for topic in entries.values() if topic.get("session_id")}
+            allowed = self.allowed
+            topic_sessions = set()
+            for chat, entries in topics.items():
+                try:
+                    if int(chat) not in allowed:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                topic_sessions.update(topic.get("session_id") for topic in entries.values()
+                                      if topic.get("session_id"))
             return {None} | topic_sessions
 
     def session_routes(self, session_id):
         with self.lock:
             main_chats = self.state.get("dm_chats", {}).get(self.profile, {})
             topics = self.state.get("topic_chats", {}).get(self.profile, {})
-            routes = ([(int(chat), None, "主对话（General）") for chat in main_chats]
+            allowed = self.allowed
+            routes = ([(int(chat), None, "主对话（General）") for chat in main_chats
+                       if self._allowed_route_chat(chat, allowed) is not None]
                       if session_id is None else [])
             if session_id is not None:
                 for chat, entries in topics.items():
+                    if self._allowed_route_chat(chat, allowed) is None:
+                        continue
                     for thread, item in entries.items():
                         if item.get("session_id") == session_id:
                             routes.append((int(chat), int(thread),
@@ -3666,6 +3687,14 @@ class Bot:
         if session_id is None and not routes and self.owner:
             routes.append((self.owner, None, "主对话（General）"))
         return routes
+
+    @staticmethod
+    def _allowed_route_chat(chat_id, allowed):
+        try:
+            chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            return None
+        return chat_id if chat_id in allowed else None
 
     def ensure_monitors(self, restart=False):
         if self.sync or self.stopping:
@@ -3929,6 +3958,8 @@ class Bot:
             return self.api.call("setMySettings", **settings)
 
         levels = (
+            # This connector rejects groups, so least privilege omits
+            # can_read_all_group_messages from every private-topic request.
             ("full", {"has_topics_enabled": True, "allows_users_to_create_topics": True,
                       "has_topic_sidebar": True}),
             ("topics_without_sidebar", {"has_topics_enabled": True,

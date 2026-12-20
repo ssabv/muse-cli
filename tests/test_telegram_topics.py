@@ -178,6 +178,39 @@ def test_non_owner_main_dm_is_tracked_for_background_approval_and_watch(env):
     assert watch["chat_id"] == user_id and "builder" in watch["text"]
 
 
+def test_removed_allowlist_dm_routes_are_filtered_after_bot_reload(env):
+    user_id = 2002
+    env.bot.conf["allowed_user_ids"].append(user_id)
+    env.bot.handle_update(msg("main route", user=user_id))
+    env.bot.handle_update(topic_msg("side route", user=user_id))
+    side_session = env.bot.chat_state(user_id, 42)["session_id"]
+    assert side_session
+
+    config = dict(env.bot.conf)
+    config["allowed_user_ids"] = [OWNER]
+    tgbot.write_private_json(tgbot.config_path(env.bot.home), config)
+    api = FakeTelegram()
+    reloaded = tgbot.Bot(api, muse=tgbot.Muse(connector=env.s.connect),
+                         home=env.bot.home, sync=True)
+    assert all(chat_id != user_id for chat_id, _thread, _title in reloaded.session_routes(None))
+    assert reloaded.session_routes(side_session) == []
+
+    reloaded.seed_ledger(None, max(e["seq"] for e in env.s.events[None]))
+    env.s.add(None, "message.assistant", "removed Main reply")
+    reloaded.check_background(None)
+    reloaded.seed_ledger(side_session, max(e["seq"] for e in env.s.events[side_session]))
+    env.s.add(side_session, "message.assistant", "removed side reply")
+    reloaded.check_background(side_session)
+
+    reloaded.state["auto_approve"] = False
+    tgbot.Monitor(reloaded, None).on_record(snapshot(APPROVAL))
+    reloaded.state["watch"] = True
+    tgbot.Monitor(reloaded, side_session).on_record(
+        json.dumps({"event": "delta.tool_start",
+                    "payload": {"tool_name": "removed-user-tool"}}))
+    assert not any(item.get("chat_id") == user_id for item in api.sent())
+
+
 def test_main_monitor_broadcasts_pending_and_watch_to_each_active_dm(env, monkeypatch):
     user_id = 2002
     env.bot.conf["allowed_user_ids"].append(user_id)
@@ -319,6 +352,16 @@ def test_deleting_untitled_side_session_uses_next_message_summary(env):
     assert env.bot.chat_state(OWNER, 42)["title"] == "话题 42"
     env.bot.handle_update(topic_msg("new summary"))
     assert env.s.sessions[-1]["title"] == "new summary"
+
+
+@pytest.mark.parametrize("legacy_title", ["主聊天", "Main", "主对话（General）"])
+def test_legacy_main_title_does_not_seed_new_side_session(env, legacy_title):
+    topic = env.bot._topic_state(OWNER, 42, create=True)
+    topic.update(session_id=None, title=legacy_title)
+    env.bot.save_state()
+    created = env.bot.ensure_topic_session(OWNER, 42, "fresh side summary")
+    assert created["title"] == "fresh side summary"
+    assert env.s.sessions[-1]["title"] == "fresh side summary"
 
 
 class _Response:

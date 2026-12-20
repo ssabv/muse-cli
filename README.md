@@ -453,7 +453,9 @@ muse-cli auth list --json
 
 ## Telegram bot
 
-发送 `/menu`（或在 Telegram 的命令菜单中点选它）即可打开管理面板，切换聊天、下载文件、处理审批或修改设置。直接发送文字、照片或文件会进入当前 Muse 聊天。面板只在主动调用时出现，可用「收起面板」关闭。原有命令仍可使用。
+General 永远绑定 Muse Main（session_id=None）。机器人启动时尝试开启 Bot API 10.5 私聊话题和侧边栏；设置失败时仍可正常使用 Main 私聊。只有正向确认的、用户手动创建的非 General 话题才获得独立 side session，并按 profile、Telegram chat 和 topic ID 隔离。话题服务消息只更新标题及开/关闭状态，不发送给 Muse。General 中的 /new 仅作提示；侧边话题中的 /new 会创建新的 side session。用 /topics 查看映射，或在话题中用 /topic clear 解除映射。
+
+发送 `/menu`（或在 Telegram 的命令菜单中点选它）即可打开管理面板、下载文件、处理审批或修改设置。General 固定绑定 Muse 主对话；侧边栏手动新建的非 General 私聊话题则使用独立 side session。直接发送文字、照片或文件会进入当前路由。面板只在主动调用时出现，可用「收起面板」关闭。
 
 Run your Muse entirely from Telegram: chat (replies stream into one message),
 answer Muse's questions with buttons, send photos and files, switch chats,
@@ -492,8 +494,8 @@ journalctl -u muse-telegram -f             # logs
 Or run it in a terminal: `muse-cli telegram run`. With `--profile NAME` the
 unit is `muse-telegram-NAME.service` and runs `muse-cli --profile NAME telegram run`.
 
-**Using it.** Type to talk to Muse in the current conversation (main chat by
-default; each Telegram chat remembers its own). Each message gets one bot
+**Using it.** Type to talk to Muse in the current conversation (Main by
+default, or an isolated manual side topic). Each message gets one bot
 message: while Muse works it shows the same live status line as the Muse app (e.g. "🦆 Updating plan")
 plus the elapsed time; the reply then streams into the same
 message (no separate "finished" ping), long replies are split, and very long ones or big code blocks arrive
@@ -520,8 +522,9 @@ hop is about 0.1 s.
 | `/menu` | open the management panel |
 | `/status` | what Muse is doing now, identity, VM, profile, auto-approve |
 | `/stop` | stop Muse's current turn (the app's Stop button, `chat.cancel`) |
-| `/chats` | your side chats as buttons (paginated); tap to open |
-| `/main`, `/new [title]` | back to the main chat / start a side chat |
+| `/chats` | browse Muse sessions within a side topic; General remains fixed |
+| `/main`, `/new [title]` | show General routing / reset the current side topic session |
+| `/topics`, `/topic [clear]` | list topic mappings / show or unbind the current topic |
 | `/history [N]`, `/unread` | last N messages here / unread counts |
 | `/rename <title>`, `/pin`, `/unpin`, `/archive`, `/unarchive`, `/delete` | manage the current side chat (`/delete` asks first) |
 | `/approvals` | pending approvals with Always allow / Deny buttons |

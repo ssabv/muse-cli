@@ -394,6 +394,8 @@ files; `rm` requires `--yes`.
 
 ## Telegram bot
 
+General always routes to Muse Main (session_id=None). The bot tries to enable Bot API 10.5 private topics, user topic creation, and the sidebar at startup; rejected settings leave ordinary Main chat available. Missing or ambiguous topic metadata, including message_thread_id=1, fails closed to Main. Only explicitly confirmed non-General topics receive side sessions isolated by profile, chat, and topic ID. Topic service updates keep titles and open/closed state without sending them to Muse. /new in General does not create a session; in a topic it resets that side session. /topics lists mappings and /topic clear unbinds the current topic.
+
 Operate Muse from Telegram (chat with streamed replies, buttons for Muse's
 questions, photos/files into System Files `telegram-inbox/`, chats,
 approvals, fs, feed, goals, ideas, usage, profiles, update). One-time setup
@@ -403,13 +405,13 @@ on the machine that runs it, after creating a bot with @BotFather:
 muse-cli telegram setup             # token at a hidden prompt (or piped on stdin, never an argument);
                                     # then send `/start CODE` to the bot to pair the owner
 muse-cli telegram install-service   # systemd unit, Restart=always (root; --user for a user unit)
-muse-cli telegram status            # config, allowed users, token check, service state
+muse-cli telegram status            # config, allowed users, token/service and topic/sidebar state
 muse-cli telegram run               # foreground instead of a service
 ```
 
 Config is `telegram.json` (mode 600) in the active profile's folder; use
 `--profile NAME` before `telegram` for another login. Bot commands: /help
-/status /stop /chats /main /new /history /unread /rename /pin /unpin /archive
+/status /stop /chats /main /new /topics /topic /history /unread /rename /pin /unpin /archive
 /unarchive /delete /approvals /autoapprove /watch /files /fs /feed /goals
 /goal /ideas /usage /wake /profile /login /update /raw. Auto-approve is on by
 default in the bot (allow_always). The allow_once fallback is off by

@@ -72,6 +72,39 @@ CLAIM_CHAIN_MAX = 3           # claim takeovers followed before taking over anyw
 QUEUE_RECHECK = 8            # a new message waits this long for a re-checked turn to end
 
 COMMANDS = [("menu", "打开 Muse 管理面板")]
+_CURRENT_ROUTE = object()
+
+
+def resolve_private_topic_thread_id(message: dict) -> int | None:
+    """Return an explicitly identified non-General private topic, else Main."""
+    if not isinstance(message, dict) or message.get("is_topic_message") is not True:
+        return None
+    chat = message.get("chat")
+    if isinstance(chat, dict) and chat.get("type") != "private":
+        return None
+    thread_id = message.get("message_thread_id")
+    if isinstance(thread_id, bool) or not isinstance(thread_id, int) or thread_id <= 1:
+        return None
+    return thread_id
+
+
+def _topic_thread_id(message: dict) -> int | None:
+    """A service update names its topic even when ordinary-message flags are absent."""
+    thread_id = message.get("message_thread_id") if isinstance(message, dict) else None
+    if isinstance(thread_id, bool) or not isinstance(thread_id, int) or thread_id <= 1:
+        topic = (message or {}).get("forum_topic_created") or {}
+        thread_id = topic.get("message_thread_id")
+    if isinstance(thread_id, int) and not isinstance(thread_id, bool) and thread_id > 1:
+        return thread_id
+    return None
+
+
+def _thread_params(thread_id):
+    return {"message_thread_id": thread_id} if thread_id is not None else {}
+
+
+def _valid_side_thread_id(thread_id: object) -> bool:
+    return (isinstance(thread_id, int) and not isinstance(thread_id, bool) and thread_id > 1)
 
 
 # -- files ------------------------------------------------------------------------
@@ -316,9 +349,15 @@ class Timing:
 class Turn:
     """A message sent to Muse, with permanent replies and one chat status."""
 
-    def __init__(self, bot, chat_id, session_id, title):
+    def __init__(self, bot, chat_id, session_id, title, thread_id=_CURRENT_ROUTE):
         self.bot = bot
         self.chat_id = chat_id
+        current_thread = getattr(bot, "current_thread_id", lambda _chat_id: None)
+        effective_thread = getattr(bot, "effective_thread_id", None)
+        route_key = getattr(bot, "route_key", Bot.route_key)
+        candidate = current_thread(chat_id) if thread_id is _CURRENT_ROUTE else thread_id
+        self.thread_id = effective_thread(chat_id, candidate) if effective_thread else candidate
+        self.route_key = route_key(chat_id, self.thread_id)
         self.session_id = session_id
         self.title = title
         self.profile = getattr(bot, "profile", None)
@@ -359,7 +398,7 @@ class Turn:
         both subscribe to the same session, so the same reply would otherwise be
         delivered twice. Decide once, at first sight of the message."""
         if key not in self.key_mine:
-            latest = getattr(self.bot, "last_user_seq", {}).get(self.chat_id)
+            latest = getattr(self.bot, "last_user_seq", {}).get(self.route_key)
             self.key_mine[key] = (self.user_seq is None or latest is None
                                   or latest == self.user_seq)
         return self.key_mine[key]
@@ -403,6 +442,13 @@ class Turn:
 
     def on_event(self, line):
         """Live chat.subscribe record (subscription thread)."""
+        route_context = getattr(self.bot, "route_context", None)
+        if route_context is None:
+            return self._on_event(line)
+        with route_context(self.chat_id, self.thread_id):
+            return self._on_event(line)
+
+    def _on_event(self, line):
         try:
             ev = json.loads(line)
         except (ValueError, TypeError):
@@ -623,12 +669,15 @@ class Bot:
         self.auth_notice_delay = auth_notice_delay
         self.edit_interval = EDIT_INTERVAL
         self.lock = threading.RLock()
+        self._route_local = threading.local()
+        self.topic_locks = {}
+        self._unpersisted_topics = set()
         self._auth_notice_timer = None
         self._auth_notice_generation = 0
         self._auth_notice_sending = None
         self._auth_recovered_during_notice = False
-        self.delivery_locks = {}   # chat_id -> lock; replies and status changes serialize
-        self.media_send_queues = {}  # chat_id -> FIFO of media jobs
+        self.delivery_locks = {}   # route key -> lock; replies and status changes serialize
+        self.media_send_queues = {}  # route key -> FIFO of media jobs
         self.media_send_active = set()
         self._pending_media = set()  # claims reserved but not actually delivered
         self.muse = muse or Muse()
@@ -671,6 +720,7 @@ class Bot:
         self.stopping = False
         self.restart_hook = None
         self.state.setdefault("chats", {})
+        self.state.setdefault("topic_chats", {})
         self.state.setdefault("watermarks", {})
         self.state.setdefault("auto_approve", True)   # the user's rule: never block Muse
         self.state.setdefault("auto_allow_once", False)  # fallback toggle, default off
@@ -723,21 +773,151 @@ class Bot:
         with self.lock:
             write_private_json(state_path(self.home), self.state)
 
-    def chat_state(self, chat_id):
-        with self.lock:
-            chats = self.state["chats"].setdefault(self.profile, {})
-            chat = chats.setdefault(str(chat_id), {"session_id": None, "title": "主聊天"})
-            if chat.get("session_id") is None:
-                chat["title"] = "主聊天"
-            return chat
+    @staticmethod
+    def route_key(chat_id, thread_id=None):
+        return chat_id if thread_id is None else (chat_id, thread_id)
 
-    def set_chat(self, chat_id, session_id, title):
+    def current_thread_id(self, chat_id=None):
+        route = getattr(self._route_local, "route", None)
+        if route is None or (chat_id is not None and route[0] != chat_id):
+            return None
+        return route[1]
+
+    def effective_thread_id(self, chat_id, thread_id=_CURRENT_ROUTE):
+        resolved = self.current_thread_id(chat_id) if thread_id is _CURRENT_ROUTE else thread_id
+        return resolved if _valid_side_thread_id(resolved) else None
+
+    @contextmanager
+    def route_context(self, chat_id, thread_id=None):
+        previous = getattr(self._route_local, "route", None)
+        self._route_local.route = (chat_id, thread_id)
+        try:
+            yield
+        finally:
+            if previous is None:
+                try:
+                    del self._route_local.route
+                except AttributeError:
+                    pass
+            else:
+                self._route_local.route = previous
+
+    def _run_in_route(self, chat_id, thread_id, fn):
+        with self.route_context(chat_id, thread_id):
+            return fn()
+
+    def _topic_state(self, chat_id, thread_id, create=False):
+        profiles = self.state.setdefault("topic_chats", {})
+        chats = profiles.setdefault(self.profile, {}) if create else profiles.get(self.profile, {})
+        topics = chats.setdefault(str(chat_id), {}) if create else chats.get(str(chat_id), {})
+        key = str(thread_id)
+        topic = topics.get(key)
+        if topic is None and create:
+            now = self.clock()
+            topic = {"session_id": None, "title": f"话题 {thread_id}",
+                     "created_at": now, "updated_at": now, "status": "open"}
+            topics[key] = topic
+        return topic
+
+    def chat_state(self, chat_id, thread_id=_CURRENT_ROUTE):
+        thread_id = self.effective_thread_id(chat_id, thread_id)
+        if thread_id is not None:
+            with self.lock:
+                topic = self._topic_state(chat_id, thread_id)
+                if topic is None:
+                    return {"session_id": None, "title": f"话题 {thread_id}",
+                            "thread_id": thread_id}
+                return {**topic, "thread_id": thread_id}
+        return {"session_id": None, "title": "主对话（General）", "thread_id": None}
+
+    def topic_lock(self, chat_id, thread_id, profile=None):
+        key = (profile or self.profile, str(chat_id), str(thread_id))
+        with self.lock:
+            return self.topic_locks.setdefault(key, threading.RLock())
+
+    def _topic_marker(self, chat_id, thread_id):
+        return (self.profile, str(chat_id), str(thread_id))
+
+    def ensure_topic_session(self, chat_id, thread_id, first_text=None, force_new=False):
+        if thread_id is None:
+            return self.chat_state(chat_id, None)
+        lock = self.topic_lock(chat_id, thread_id)
+        with lock:
+            marker = self._topic_marker(chat_id, thread_id)
+            topic = self._topic_state(chat_id, thread_id, create=True)
+            if topic.get("session_id") and not force_new:
+                if marker in self._unpersisted_topics:
+                    try:
+                        self.save_state()
+                    except Exception as error:
+                        raise RuntimeError(f"侧边话题映射写入失败，请稍后重试：{error}") from error
+                    self._unpersisted_topics.discard(marker)
+                return {**topic, "thread_id": thread_id}
+            summary = " ".join(str(first_text or "").split())[:80].strip()
+            title = str(topic.get("title") or "").strip()
+            if not title or title == f"话题 {thread_id}":
+                title = summary or f"话题 {thread_id}"
+            try:
+                with self.muse.gw() as gateway:
+                    result = backend.session_start(gateway, title)
+                session_id = (result.get("session_id") or result.get("id")
+                              or (result.get("session") or {}).get("session_id"))
+                if not session_id:
+                    raise RuntimeError("Muse 未返回 side session ID")
+                topic.update(session_id=session_id, title=title, updated_at=self.clock())
+                try:
+                    self.save_state()
+                except Exception:
+                    self._unpersisted_topics.add(marker)
+                    raise
+                self._unpersisted_topics.discard(marker)
+            except Exception as error:
+                log.exception("topic session start failed chat=%s thread=%s", chat_id, thread_id)
+                raise RuntimeError(f"侧边话题会话创建失败，请稍后重试：{error}") from error
+        self.ensure_monitors()
+        return {**topic, "thread_id": thread_id}
+
+    def set_chat(self, chat_id, session_id, title, thread_id=_CURRENT_ROUTE):
+        thread_id = self.effective_thread_id(chat_id, thread_id)
+        if thread_id is not None:
+            with self.lock:
+                topic = self._topic_state(chat_id, thread_id, create=True)
+                topic.update(session_id=session_id, title=title or f"话题 {thread_id}",
+                             updated_at=self.clock())
+                self.save_state()
+            self.ensure_monitors()
+            return
         with self.lock:
             self.state["chats"].setdefault(self.profile, {})[str(chat_id)] = {
                 "session_id": session_id,
                 "title": title or ("分支聊天" if session_id else "主聊天")}
             self.save_state()
         self.ensure_monitors()
+
+    def record_topic_service(self, chat_id, msg):
+        thread_id = _topic_thread_id(msg)
+        if thread_id is None:
+            return False
+        services = ("forum_topic_created", "forum_topic_edited",
+                    "forum_topic_closed", "forum_topic_reopened")
+        service = next((name for name in services if isinstance(msg.get(name), dict)), None)
+        if service is None:
+            return False
+        detail = msg[service]
+        with self.lock:
+            topic = self._topic_state(chat_id, thread_id, create=True)
+            title = detail.get("name")
+            if title:
+                topic["title"] = str(title)[:120]
+            if service == "forum_topic_closed":
+                topic["status"] = "closed"
+            elif service in ("forum_topic_created", "forum_topic_reopened"):
+                topic["status"] = "open"
+            topic["updated_at"] = self.clock()
+            self.save_state()
+        log.info("topic service %s chat=%s thread=%s title=%r", service, chat_id, thread_id,
+                 topic.get("title"))
+        return True
 
     def watermark(self, session_id, profile=None):
         return self.state["watermarks"].get(profile or self.profile, {}).get(session_id or MAIN)
@@ -891,19 +1071,19 @@ class Bot:
     def register_turn(self, turn):
         with self.lock:
             self.inflight_turns.append(turn)
-            self.turns[turn.chat_id] = turn
+            self.turns[turn.route_key] = turn
 
     def unregister_turn(self, turn):
         with self.lock:
             if turn in self.inflight_turns:
                 self.inflight_turns.remove(turn)
-            if self.turns.get(turn.chat_id) is turn:
+            if self.turns.get(turn.route_key) is turn:
                 previous = next((t for t in reversed(self.inflight_turns)
-                                 if t.chat_id == turn.chat_id and not t.finished), None)
+                                 if t.route_key == turn.route_key and not t.finished), None)
                 if previous is None:
-                    self.turns.pop(turn.chat_id, None)
+                    self.turns.pop(turn.route_key, None)
                 else:
-                    self.turns[turn.chat_id] = previous
+                    self.turns[turn.route_key] = previous
 
     def turn_muse(self, profile, cfg):
         if profile == self.profile and self.muse.config() == cfg:
@@ -939,7 +1119,8 @@ class Bot:
 
     # -- telegram output ------------------------------------------------------
     def send(self, chat_id, text, markup=None, html=True, reply_to=None, silent=False,
-             _ledger=None, _chunk_offset=0, _complete_ledger=True):
+             _ledger=None, _chunk_offset=0, _complete_ledger=True,
+             thread_id=_CURRENT_ROUTE):
         """Send text (split when long). html=True: TEXT is HTML; "md": Markdown,
         converted; False: plain. Falls back to plain text on a parse error.
         Returns the last message id."""
@@ -955,7 +1136,8 @@ class Bot:
             last = i == len(pieces) - 1
             try:
                 mid = self._send_one(chat_id, piece, markup if last else None,
-                                     html, reply_to, silent)
+                                     html, reply_to, silent,
+                                     self.effective_thread_id(chat_id, thread_id))
             except Exception as error:  # noqa: BLE001 - continue after definite, skippable rejects
                 if not _skippable_chunk_error(error):
                     log.warning("Telegram text chunk send failed %d/%d chat=%s: %s",
@@ -975,9 +1157,10 @@ class Bot:
                                   profile=_ledger["profile"], complete=True)
         return mid
 
-    def _send_one(self, chat_id, text, markup, html, reply_to, silent):
+    def _send_one(self, chat_id, text, markup, html, reply_to, silent, thread_id=None):
         kw = {"chat_id": chat_id, "reply_markup": markup, "reply_to_message_id": reply_to,
-              "disable_web_page_preview": True, "disable_notification": True if silent else None}
+              "disable_web_page_preview": True, "disable_notification": True if silent else None,
+              **_thread_params(thread_id)}
         if html:
             body = md_to_html(text) if html == "md" else text
             if len(body) <= 4096 or len(_strip_tags(body)) <= 4096:
@@ -1030,16 +1213,18 @@ class Bot:
     def edit_plain(self, chat_id, msg_id, text, replaceable_key=None):
         self.edit(chat_id, msg_id, text, html=False, replaceable_key=replaceable_key)
 
-    def send_doc(self, chat_id, name, data, caption=None, markup=None, mime=None):
+    def send_doc(self, chat_id, name, data, caption=None, markup=None, mime=None,
+                 thread_id=_CURRENT_ROUTE):
+        thread_id = self.effective_thread_id(chat_id, thread_id)
         kind = file_kind(name, mime, len(data))
         try:
             return self.api.send_file(chat_id, name, data, caption=caption, kind=kind,
-                                      reply_markup=markup)
+                                      reply_markup=markup, **_thread_params(thread_id))
         except TelegramError as e:
             if kind != "document":   # a format Telegram will not show inline: send the file
                 log.info("%s rejected for %s (%s); sending as a document", kind, name, e)
                 return self.api.send_file(chat_id, name, data, caption=caption, kind="document",
-                                          reply_markup=markup)
+                                          reply_markup=markup, **_thread_params(thread_id))
             raise
 
     def remember_user_seq(self, session_id, seq):
@@ -1152,46 +1337,52 @@ class Bot:
             return f
         return self.media_pool.submit(self._timed_download, r, muse)
 
-    def _queue_media_job(self, chat_id, fn):
+    def _queue_media_job(self, chat_id, fn, thread_id=_CURRENT_ROUTE):
         """Run media jobs FIFO per chat without holding up text delivery."""
+        thread_id = self.effective_thread_id(chat_id, thread_id)
+        route_key = self.route_key(chat_id, thread_id)
         if self.sync:
-            return fn()
+            with self.route_context(chat_id, thread_id):
+                return fn()
         with self.lock:
-            queue = self.media_send_queues.setdefault(chat_id, collections.deque())
+            queue = self.media_send_queues.setdefault(route_key, collections.deque())
             queue.append(fn)
-            if chat_id in self.media_send_active:
+            if route_key in self.media_send_active:
                 return None
-            self.media_send_active.add(chat_id)
+            self.media_send_active.add(route_key)
         try:
-            self.media_send_pool.submit(self._drain_media_jobs, chat_id)
+            self.media_send_pool.submit(self._drain_media_jobs, route_key)
         except Exception:
             with self.lock:
-                self.media_send_active.discard(chat_id)
+                self.media_send_active.discard(route_key)
             raise
 
-    def _drain_media_jobs(self, chat_id):
+    def _drain_media_jobs(self, route_key):
+        chat_id, thread_id = route_key if isinstance(route_key, tuple) else (route_key, None)
         while True:
             with self.lock:
-                queue = self.media_send_queues.get(chat_id)
+                queue = self.media_send_queues.get(route_key)
                 if not queue:
-                    self.media_send_queues.pop(chat_id, None)
-                    self.media_send_active.discard(chat_id)
+                    self.media_send_queues.pop(route_key, None)
+                    self.media_send_active.discard(route_key)
                     return
                 job = queue.popleft()
             try:
-                job()
+                with self.route_context(chat_id, thread_id):
+                    job()
             except Exception as e:  # noqa: BLE001 - a failed file must not stop later jobs
                 log.warning("media worker failed chat=%s: %s", chat_id, e)
 
     def _queue_send_media(self, chat_id, session_id, seq, resource, *, on_complete=None,
                           **kwargs):
+        kwargs.setdefault("thread_id", self.current_thread_id(chat_id))
         def send():
             self.send_media(chat_id, session_id, seq, resource, **kwargs)
             if on_complete and self.media_sent(
                     chat_id, session_id, seq, resource, kwargs.get("profile"),
                     kwargs.get("turn_seq")):
                 on_complete()
-        return self._queue_media_job(chat_id, send)
+        return self._queue_media_job(chat_id, send, kwargs.get("thread_id"))
 
     def _timed_download(self, r, muse=None):
         t0 = time.monotonic()
@@ -1200,11 +1391,12 @@ class Bot:
 
     def send_media(self, chat_id, session_id, seq, r, prefix="", fetched=None, claimed=False,
                    turn_seq=None,
-                   muse=None, profile=None):
+                   muse=None, profile=None, thread_id=_CURRENT_ROUTE):
         """Download one file Muse showed and send it (photo/video/audio/document),
         full size, as Muse stored it. Each (chat, session, turn, path) is sent once,
         whichever path (live turn, end of turn, background monitor) gets there
         first. FETCHED: a prefetch() future. A failure becomes a short notice."""
+        thread_id = self.effective_thread_id(chat_id, thread_id)
         if not claimed and not self.claim_media(chat_id, session_id, seq, r, profile, turn_seq):
             return False
         name, label = media_name(r), media_label(r)
@@ -1245,7 +1437,8 @@ class Bot:
             return True
         t2 = time.monotonic()
         try:
-            self.send_doc(chat_id, name, data, caption=caption, mime=r.get("mime"))
+            self.send_doc(chat_id, name, data, caption=caption, mime=r.get("mime"),
+                          thread_id=thread_id)
             self.complete_media(chat_id, session_id, seq, r, profile, turn_seq)
             self.clear_media_failure_notice(chat_id, session_id, seq, r, profile, turn_seq)
             log.info("media sent chat=%s seq=%s kind=%s bytes=%d download=%.2f wait=%.2f upload=%.2f",
@@ -1280,7 +1473,7 @@ class Bot:
             seq = _payload(ev).get("chat_event_seq")
             self._queue_media_job(turn.chat_id,
                                   lambda turn=turn, r=r, fut=fut, seq=seq:
-                                  self._send_live(turn, r, fut, seq))
+                                  self._send_live(turn, r, fut, seq), turn.thread_id)
 
     def _send_live(self, turn, r, fut, seq=None):
         """A file Muse showed mid-turn: send it now as its own message.
@@ -1460,15 +1653,27 @@ class Bot:
         if uid is None or int(uid) not in self.allowed:
             log.info("ignored update %s from user %s (not allowed)", u.get("update_id"), uid)
             return
+        if msg and self.record_topic_service(chat.get("id"), msg):
+            return
         if cq:
             return self.on_callback(cq, int(uid))
         if msg:
             return self.on_message(msg, int(uid))
 
     def background(self, fn, *a):
+        route = getattr(self._route_local, "route", None)
         if self.sync:
-            return fn(*a)
-        self.pool.submit(self._guard, fn, *a)
+            if route is None:
+                return fn(*a)
+            with self.route_context(*route):
+                return fn(*a)
+        self.pool.submit(self._guard_bound, route, fn, *a)
+
+    def _guard_bound(self, route, fn, *a):
+        if route is None:
+            return self._guard(fn, *a)
+        with self.route_context(*route):
+            return self._guard(fn, *a)
 
     def _guard(self, fn, *a):
         try:
@@ -1478,9 +1683,22 @@ class Bot:
 
     def on_message(self, msg, uid):
         chat_id = msg["chat"]["id"]
+        thread_id = resolve_private_topic_thread_id(msg)
+        with self.route_context(chat_id, thread_id):
+            return self._on_message(msg, uid, thread_id)
+
+    def _on_message(self, msg, uid, thread_id):
+        chat_id = msg["chat"]["id"]
         text = msg.get("text") or ""
         head, _, rest = text.partition(" ")
         name = head[1:].split("@", 1)[0].lower() if head.startswith("/") else None
+        if thread_id is not None and name != "new":
+            try:
+                self.ensure_topic_session(chat_id, thread_id, text or
+                                          (msg.get("caption") or ""))
+            except RuntimeError as error:
+                self.send(chat_id, str(error), html=False)
+                return
         if name is not None and hasattr(self, "cmd_" + name):
             if name in ("login", "cancel"):
                 # Consume these in update order, before the next message can arrive.
@@ -1531,9 +1749,15 @@ class Bot:
             self.send(chat_id, f"⚠️ {esc(str(e)[:600])}")
 
     def on_callback(self, cq, uid):
-        data = cq.get("data") or ""
         message = cq.get("message") or {}
         chat_id = message.get("chat", {}).get("id") or uid
+        thread_id = resolve_private_topic_thread_id(message)
+        with self.route_context(chat_id, thread_id):
+            return self._on_callback(cq, uid, chat_id)
+
+    def _on_callback(self, cq, uid, chat_id):
+        data = cq.get("data") or ""
+        message = cq.get("message") or {}
         mid = message.get("message_id")
         entry = self.callbacks.get(data[2:]) if data.startswith("c:") else None
         if data.startswith("p:") and data[2:] in panel.PAGES:
@@ -1559,21 +1783,31 @@ class Bot:
 
     def _run_callback(self, chat_id, mid, action, args):
         try:
+            thread_id = self.current_thread_id(chat_id)
+            if thread_id is not None:
+                self.ensure_topic_session(chat_id, thread_id)
             getattr(self, "cb_" + action)(chat_id, mid, *args)
+        except RuntimeError as error:
+            self.send(chat_id, str(error), html=False)
         except AuthError:
             self.send(chat_id, "🔑 muse.ai 登录已过期，请用 /login 更新 Cookie。")
         except (GatewayError, TimeoutError, ValueError, ConnectionError, TelegramError) as e:
             self.send(chat_id, f"⚠️ {esc(str(e)[:600])}")
 
     # -- turns ------------------------------------------------------------------
-    def active_turn(self, chat_id):
+    def active_turn(self, chat_id, thread_id=_CURRENT_ROUTE):
+        route_key = self.route_key(chat_id, self.effective_thread_id(chat_id, thread_id))
         return next((t for t in reversed(self.inflight_turns)
-                     if t.chat_id == chat_id and not t.finished),
-                    (self.turns.get(chat_id) if self.turns.get(chat_id)
-                     and not self.turns[chat_id].finished else None))
+                     if t.route_key == route_key and not t.finished),
+                    (self.turns.get(route_key) if self.turns.get(route_key)
+                     and not self.turns[route_key].finished else None))
 
     def enqueue(self, chat_id, job):
         """Capture the target at enqueue time; interjections get their own turn."""
+        thread_id = self.current_thread_id(chat_id)
+        route_key = self.route_key(chat_id, thread_id)
+        if thread_id is not None and job[0] == "text":
+            self.ensure_topic_session(chat_id, thread_id, job[1])
         with self.lock:
             turn = self.active_turn(chat_id)
             profile = self.profile
@@ -1594,17 +1828,17 @@ class Bot:
                 start = False
             else:
                 dispatch = False
-                ahead = len(self.queues[chat_id])
-                self.queues[chat_id].append(bound)
-                start = chat_id not in self.workers
+                ahead = len(self.queues[route_key])
+                self.queues[route_key].append(bound)
+                start = route_key not in self.workers
                 if start:
-                    self.workers[chat_id] = None
+                    self.workers[route_key] = None
         if job[0] == "text":
             # The user spoke again: drop the status now; the turn that owns the
             # answer recreates it at the bottom after its next reply.
-            with self._delivery_lock(chat_id):
+            with self._delivery_lock(chat_id, thread_id):
                 self.status_drop(chat_id, "⬆️")
-        log.info("queue chat=%s job=%s ahead=%d turn_active=%s", chat_id, job[0], ahead,
+        log.info("queue chat=%s thread=%s job=%s ahead=%d turn_active=%s", chat_id, thread_id, job[0], ahead,
                  turn is not None)
         if dispatch:
             # Each turn has its own subscription lease on the multiplexed gateway;
@@ -1619,20 +1853,23 @@ class Bot:
         if not start:
             return
         if self.sync:
-            self._drain(chat_id)
+            self._drain(route_key)
             return
-        t = threading.Thread(target=self._drain, args=(chat_id,), daemon=True, name=f"tg-turn-{chat_id}")
+        t = threading.Thread(target=self._drain, args=(route_key,), daemon=True, name=f"tg-turn-{chat_id}-{thread_id}")
         with self.lock:
-            self.workers[chat_id] = t
+            self.workers[route_key] = t
         t.start()
 
-    def _start_turn_job(self, chat_id, job):
+    def _start_turn_job(self, chat_id, job, thread_id=None):
+        if thread_id is None:
+            thread_id = self.current_thread_id(chat_id)
         def run():
-            try:
-                self._run_job(chat_id, job)
-            finally:
-                with self.lock:
-                    self.turn_threads.discard(threading.current_thread())
+            with self.route_context(chat_id, thread_id):
+                try:
+                    self._run_job(chat_id, job)
+                finally:
+                    with self.lock:
+                        self.turn_threads.discard(threading.current_thread())
 
         t = threading.Thread(target=run, daemon=True, name=f"tg-interjection-{chat_id}")
         with self.lock:
@@ -1659,27 +1896,37 @@ class Bot:
                 return
             log.info("queue chat=%s: Muse still running after re-check; message queued", chat_id)
         with self.lock:
-            still_queued = bool(self.queues[chat_id])
+            route_key = self.route_key(chat_id, self.current_thread_id(chat_id))
+            still_queued = bool(self.queues[route_key])
         if still_queued:
             self.send(chat_id, "⏳ 消息已排队。Muse 还在处理上一条消息，可用 /stop 停止任务并清空队列。",
                       silent=True)
 
-    def _drain(self, chat_id):
+    def _drain(self, route_key):
+        chat_id, thread_id = route_key if isinstance(route_key, tuple) else (route_key, None)
+        with self.route_context(chat_id, thread_id):
+            return self._drain_route(route_key)
+
+    def _drain_route(self, route_key):
         while True:
             with self.lock:
-                if not self.queues[chat_id]:
-                    self.workers.pop(chat_id, None)
+                if not self.queues[route_key]:
+                    self.workers.pop(route_key, None)
                     return
-                job = self.queues[chat_id].popleft()
-            log.info("dequeue chat=%s job=%s left=%d", chat_id, job[0], len(self.queues[chat_id]))
+                job = self.queues[route_key].popleft()
+            chat_id = route_key[0] if isinstance(route_key, tuple) else route_key
+            log.info("dequeue chat=%s job=%s left=%d", chat_id, job[0], len(self.queues[route_key]))
             self._run_job(chat_id, job)
 
-    def run_turn(self, chat_id, text, t_recv=None, profile=None, cfg=None, session_id=None, title=None):
+    def run_turn(self, chat_id, text, t_recv=None, profile=None, cfg=None, session_id=None,
+                 title=None, thread_id=None):
+        if thread_id is None:
+            thread_id = self.current_thread_id(chat_id)
         if cfg is None:
-            cs = dict(self.chat_state(chat_id))
+            cs = dict(self.chat_state(chat_id, thread_id))
             profile, cfg = self.profile, dict(self.muse.config())
             session_id, title = cs["session_id"], cs["title"]
-        turn = Turn(self, chat_id, session_id, title)
+        turn = Turn(self, chat_id, session_id, title, thread_id)
         turn.profile, turn.cfg = profile, cfg
         turn.muse = self.turn_muse(profile, cfg)
         turn.auto_approve = self.auto_approve_for(cfg)
@@ -1697,7 +1944,8 @@ class Bot:
             if self.sync:
                 bubble()
             else:
-                bubble_t = threading.Thread(target=bubble, daemon=True, name=f"tg-bubble-{chat_id}")
+                bubble_t = threading.Thread(target=lambda: self._run_in_route(
+                    chat_id, thread_id, bubble), daemon=True, name=f"tg-bubble-{chat_id}")
                 bubble_t.start()
             cfg = turn.cfg
             gw = turn.muse.connect(cfg)
@@ -1718,7 +1966,7 @@ class Bot:
                                      "请先用 /history 查看记录，再决定是否重发。")
                     return
                 turn.user_seq = user_seq
-                self.last_user_seq[chat_id] = user_seq
+                self.last_user_seq[turn.route_key] = user_seq
                 self.remember_user_seq(turn.session_id, user_seq)
                 turn.dirty = True
                 turn.maybe_edit(force=True)
@@ -1745,11 +1993,14 @@ class Bot:
             turn.timing.mark("done")
             log.info("timing chat=%s %s", chat_id, turn.timing.summary())
 
-    def resume_turn(self, chat_id, session_id, title, after_seq, profile=None, cfg=None):
+    def resume_turn(self, chat_id, session_id, title, after_seq, profile=None, cfg=None,
+                    thread_id=None):
         """Keep following a turn after a human decided an approval."""
+        if thread_id is None:
+            thread_id = self.current_thread_id(chat_id)
         if cfg is None:
             profile, cfg = self.profile, dict(self.muse.config())
-        turn = Turn(self, chat_id, session_id, title)
+        turn = Turn(self, chat_id, session_id, title, thread_id)
         turn.profile, turn.cfg = profile, cfg
         turn.muse = self.turn_muse(profile, cfg)
         turn.auto_approve = self.auto_approve_for(cfg)
@@ -1773,10 +2024,10 @@ class Bot:
         turn.finish()
         turn.delivering = True
         try:
-            delivery_lock = self._delivery_lock(turn.chat_id)
+            delivery_lock = self._delivery_lock(turn.chat_id, turn.thread_id)
             with delivery_lock:
                 try:
-                    self.status_drop(turn.chat_id, "⬆️")
+                    self.status_drop(turn.chat_id, "⬆️", turn.thread_id)
                     self.send(turn.chat_id, text, html=False)
                 except Exception:  # noqa: BLE001
                     pass
@@ -1813,6 +2064,10 @@ class Bot:
             log.warning("early events subscription failed: %s", e)
 
     def _tick_turn(self, turn, gw):
+        with self.route_context(turn.chat_id, turn.thread_id):
+            return self._tick_turn_bound(turn, gw)
+
+    def _tick_turn_bound(self, turn, gw):
         """Flush throttled edits; poll history when no live deltas arrive.
         Uses the sending connection, which nothing else reads during the turn."""
         last_poll = 0.0
@@ -1858,14 +2113,18 @@ class Bot:
         self.finish_turn(turn, res)
 
     def finish_turn(self, turn, res):
+        with self.route_context(turn.chat_id, turn.thread_id):
+            return self._finish_turn_routed(turn, res)
+
+    def _finish_turn_routed(self, turn, res):
         """Deliver a finished turn; session_busy stays true throughout."""
         turn.finish()
         turn.delivering = True   # busy while queued on the lock too, not just sending
         try:
-            delivery_lock = self._delivery_lock(turn.chat_id)
+            delivery_lock = self._delivery_lock(turn.chat_id, turn.thread_id)
             with delivery_lock:
                 try:
-                    self.status_drop(turn.chat_id, "⬆️")
+                    self.status_drop(turn.chat_id, "⬆️", turn.thread_id)
                     self._finish_turn(turn, res)
                 finally:
                     self._cleanup_turn_status(turn)
@@ -1889,7 +2148,7 @@ class Bot:
                 self.api.call("deleteMessage", chat_id=turn.chat_id, message_id=stale)
             except Exception:  # noqa: BLE001 - it may already be gone
                 pass
-        other = self.newest_turn(turn.chat_id)
+        other = self.newest_turn(turn.chat_id, turn.thread_id)
         if other is not None and not other.finished:
             self.status_create(other)
 
@@ -2003,21 +2262,23 @@ class Bot:
             self.send_md(chat_id, tail, markup)
 
     # -- the chat's single status bubble ------------------------------------------
-    def _delivery_lock(self, chat_id):
+    def _delivery_lock(self, chat_id, thread_id=_CURRENT_ROUTE):
+        route_key = self.route_key(chat_id, self.effective_thread_id(chat_id, thread_id))
         with self.lock:
-            return self.delivery_locks.setdefault(chat_id, threading.RLock())
+            return self.delivery_locks.setdefault(route_key, threading.RLock())
 
     def status_owner(self, turn):
         """The status entry of TURN's chat, only if TURN owns it."""
         with self.lock:
-            cur = self.statuses.get(turn.chat_id)
+            cur = self.statuses.get(turn.route_key)
         return cur if cur and cur.get("turn") is turn else None
 
-    def newest_turn(self, chat_id):
+    def newest_turn(self, chat_id, thread_id=_CURRENT_ROUTE):
         """The live turn that owns the chat's status bubble (the last one)."""
+        route_key = self.route_key(chat_id, self.effective_thread_id(chat_id, thread_id))
         with self.lock:
             turns = [t for t in self.inflight_turns
-                     if t.chat_id == chat_id and not t.finished]
+                     if t.route_key == route_key and not t.finished]
         return turns[-1] if turns else None
 
     def status_create(self, turn, text=None):
@@ -2027,32 +2288,40 @@ class Bot:
         leave the previous bubble orphaned in the chat."""
         if turn.finished:
             return None
-        self.status_drop(turn.chat_id, "⬆️")
+        self.status_drop(turn.chat_id, "⬆️", turn.thread_id)
         text = text or turn.render_status()
         try:
-            mid = self.api.call("sendMessage", chat_id=turn.chat_id, text=text)["message_id"]
+            mid = self.api.call("sendMessage", chat_id=turn.chat_id, text=text,
+                                **_thread_params(turn.thread_id))["message_id"]
         except Exception as e:  # noqa: BLE001 - a missing status must not break the turn
             log.warning("status bubble failed chat=%s: %s", turn.chat_id, e)
             return None
         with self.lock:
-            self.statuses[turn.chat_id] = {"id": mid, "text": text, "turn": turn}
+            self.statuses[turn.route_key] = {"id": mid, "text": text, "turn": turn}
             saved = self.state.setdefault("status_msgs", {})
-            saved[str(turn.chat_id)] = mid
+            saved[self.status_key(turn.chat_id, turn.thread_id)] = mid
             self.save_state()
         turn.status_msg_id = mid
         turn.status_shown = text
         turn.timing.mark("bubble_sent")
         return mid
 
-    def status_drop(self, chat_id, fallback=None):
+    @staticmethod
+    def status_key(chat_id, thread_id=None):
+        return str(chat_id) if thread_id is None else f"{chat_id}:{thread_id}"
+
+    def status_drop(self, chat_id, fallback=None, thread_id=_CURRENT_ROUTE):
         """Delete the chat's status bubble (interjection, or before a reply)."""
+        thread_id = self.effective_thread_id(chat_id, thread_id)
+        route_key = self.route_key(chat_id, thread_id)
         with self.lock:
-            cur = self.statuses.pop(chat_id, None)
+            cur = self.statuses.pop(route_key, None)
             if cur and cur["turn"].status_msg_id == cur["id"]:
                 cur["turn"].status_msg_id = None
             saved = self.state.get("status_msgs") or {}
-            if str(chat_id) in saved:
-                saved.pop(str(chat_id), None)
+            status_key = self.status_key(chat_id, thread_id)
+            if status_key in saved:
+                saved.pop(status_key, None)
                 self.save_state()
         if cur is None:
             return
@@ -2069,9 +2338,9 @@ class Bot:
     def status_refresh(self, turn):
         """Delete the status and recreate it: the status stays the last message."""
         with self.lock:
-            has_status = turn.chat_id in self.statuses
+            has_status = turn.route_key in self.statuses
         if has_status:
-            self.status_drop(turn.chat_id, "⬆️")
+            self.status_drop(turn.chat_id, "⬆️", turn.thread_id)
         if not turn.finished:
             self.status_create(turn)
 
@@ -2099,12 +2368,12 @@ class Bot:
         ledger = ({"profile": turn.profile, "session_id": turn.session_id, "seq": seq}
                   if seq is not None else None)
         with self.lock:
-            delivery_lock = self.delivery_locks.setdefault(turn.chat_id, threading.Lock())
+            delivery_lock = self.delivery_locks.setdefault(turn.route_key, threading.Lock())
         with delivery_lock:
             with self.lock:
-                has_status = turn.chat_id in self.statuses
+                has_status = turn.route_key in self.statuses
             if has_status:
-                self.status_drop(turn.chat_id, "⬆️")
+                self.status_drop(turn.chat_id, "⬆️", turn.thread_id)
             try:
                 if needs_document(text):
                     self.send_doc_or_text(turn.chat_id, doc_name(f"muse-reply-{seq or 0}", text), text,
@@ -2117,7 +2386,7 @@ class Bot:
                     turn.live_sent_keys.discard(key)
                     if turn.live_texts and turn.live_texts[-1] == text.strip():
                         turn.live_texts.pop()
-            newest = self.newest_turn(turn.chat_id)
+            newest = self.newest_turn(turn.chat_id, turn.thread_id)
             if newest is not None and not newest.finished:
                 self.status_create(newest)
 
@@ -2433,8 +2702,13 @@ class Bot:
                     self._fail_claim(claim, a["approval_id"])
         return done
 
-    def on_pending(self, pend):
+    def on_pending(self, pend, chat_id=None, thread_id=None):
         """Monitor saw pending approvals (from any turn, ours or not)."""
+        def send_notice(text, markup=None, silent=False):
+            if chat_id is None:
+                return self.notify(text, markup, silent=silent)
+            return self.send(chat_id, text, markup, silent=silent, thread_id=thread_id)
+
         described = [describe_approval(a) for a in pend]
         if self.auto_approve:
             # Only ids already decided are skipped here: an in-flight id
@@ -2460,7 +2734,7 @@ class Bot:
                             to_notify.append(d)
                 for d in to_notify:
                     label = "总是允许" if decisions.get(d["approval_id"], FOREVER) == FOREVER else "仅这一次"
-                    self.notify(f"✅ 已自动审批（{label}）：{esc(d.get('title') or d['approval_id'])}",
+                    send_notice(f"✅ 已自动审批（{label}）：{esc(d.get('title') or d['approval_id'])}",
                                 silent=True)
             # Approvals auto-approve may not decide (no forever option and
             # the allow_once fallback off, or deny-only) would otherwise sit
@@ -2475,7 +2749,7 @@ class Bot:
             if d["approval_id"] in self.notified:
                 continue
             self.notified.add(d["approval_id"])
-            self.notify(self.approval_text(d), self.approval_markup(d))
+            send_notice(self.approval_text(d), self.approval_markup(d))
 
     def approval_text(self, d):
         t = f"🔐 <b>{esc(d.get('title') or '待审批')}</b>\n{esc(d.get('question') or '')}"
@@ -2612,7 +2886,8 @@ class Bot:
     def cmd_stop(self, chat_id, arg, reply=None, **_):
         respond = reply or self.send
         cs = self.chat_state(chat_id)
-        turns = [t for t in self.all_turns() if t.chat_id == chat_id and not t.finished]
+        route_key = self.route_key(chat_id, self.current_thread_id(chat_id))
+        turns = [t for t in self.all_turns() if t.route_key == route_key and not t.finished]
         targets = {(t.profile, t.session_id, t.muse) for t in turns}
         if not targets:
             targets = {(self.profile, cs["session_id"], self.muse)}
@@ -2622,8 +2897,8 @@ class Bot:
                 result = backend.cancel_turn(g, sid)
             cancelled = cancelled or (bool(result.get("cancelled")) if isinstance(result, dict) else False)
         with self.lock:
-            dropped = len(self.queues[chat_id])
-            self.queues[chat_id].clear()
+            dropped = len(self.queues[route_key])
+            self.queues[route_key].clear()
         log.info("stop chat=%s sessions=%s cancelled=%s dropped=%d", chat_id,
                  [sid or MAIN for _profile, sid, _muse in targets], cancelled, dropped)
         for turn in turns:
@@ -2655,7 +2930,16 @@ class Bot:
         ident = st.get("identity") if isinstance(st.get("identity"), dict) else {}
         name = ident.get("name") or ident.get("display_name") or ident.get("assistant_name")
         turn = self.active_turn(chat_id)
-        here = f"{esc(cs['title'])}（<code>{esc(cs['session_id'])}</code>）" if cs["session_id"] else "主聊天"
+        settings = self.state.get("topic_settings") or {}
+        def capability(field):
+            if settings.get(field) is True:
+                return "已开启"
+            return "未开启" if settings.get(field) is False else "未确认"
+        if cs.get("thread_id") is not None:
+            here = (f"侧边话题：{esc(cs['title'])}（ID <code>{cs['thread_id']}</code>） · "
+                    f"side session <code>{esc(cs.get('session_id') or '尚未创建')}</code>")
+        else:
+            here = "主对话（General）"
         now = (f"{esc(turn.status)} · {fmt_secs(self.clock() - turn.started)}" if turn
                else "空闲（本聊天暂无任务）")
         lines = [f"<b>Muse</b>{' · ' + esc(name) if name else ''}",
@@ -2668,24 +2952,72 @@ class Bot:
                  f"{'开启（总是允许）' if self.auto_approve else '关闭'} · 备用选项「仅这一次」："
                  f"{'开启' if self.auto_allow_once else '关闭'} · 进度转发："
                  f"{'开启' if self.state.get('watch') else '关闭'}",
+                 f"私聊话题：{capability('enabled')} · 侧边栏：{capability('sidebar')} · "
+                 f"用户可建话题：{capability('allows_users_to_create_topics')}",
                  f"muse-cli {esc(__version__)}"]
         if ident.get("tagline") or ident.get("vibe"):
             lines.insert(1, f"<i>{esc(str(ident.get('tagline') or ident.get('vibe'))[:300])}</i>")
         respond(chat_id, "\n".join(lines))
 
     def cmd_main(self, chat_id, arg, **_):
-        self.set_chat(chat_id, None, "主聊天")
-        self.send(chat_id, "💬 已切换到<b>主聊天</b>。")
+        if self.current_thread_id(chat_id) is not None:
+            return self.send(chat_id, "侧边话题固定绑定独立会话；General 才是主对话。")
+        self.send(chat_id, "💬 当前就是<b>主对话（General）</b>。")
 
     def cmd_new(self, chat_id, arg, reply=None, **_):
         respond = reply or self.send
-        with self.muse.gw() as g:
-            d = backend.session_start(g, arg or None)
-        sid = d.get("session_id") or d.get("id") or (d.get("session") or {}).get("session_id")
-        if not sid:
-            return respond(chat_id, f"⚠️ Muse 未返回会话 ID：<code>{esc(json.dumps(d)[:300])}</code>")
-        self.set_chat(chat_id, sid, arg or "新聊天")
-        respond(chat_id, f"🆕 已进入新的分支聊天：<b>{esc(arg or '新聊天')}</b>")
+        thread_id = self.current_thread_id(chat_id)
+        if thread_id is None:
+            return respond(chat_id, "General 固定为主对话；如需开启侧边临时会话，请在侧边栏手动新建一个话题。")
+        with self.lock:
+            topic = self._topic_state(chat_id, thread_id, create=True)
+            if arg.strip():
+                topic["title"] = arg.strip()[:120]
+                topic["updated_at"] = self.clock()
+        try:
+            created = self.ensure_topic_session(chat_id, thread_id, arg.strip(), force_new=True)
+        except RuntimeError as error:
+            return respond(chat_id, str(error), html=False)
+        respond(chat_id, f"🆕 已为侧边话题创建新的 Muse 会话：<b>{esc(created['title'])}</b>")
+
+    def cmd_topic(self, chat_id, arg, **_):
+        thread_id = self.current_thread_id(chat_id)
+        if thread_id is None:
+            entries = self.state.get("topic_chats", {}).get(self.profile, {}).get(str(chat_id), {})
+            parts = arg.strip().split()
+            if parts and parts[0].lower() in ("clear", "unbind", "解除", "清理"):
+                target = parts[1] if len(parts) > 1 else None
+                if not target or not target.isdecimal() or int(target) <= 1:
+                    return self.send(chat_id, "用法：/topic clear <话题 ID>")
+                with self.lock:
+                    removed = entries.pop(target, None)
+                    self.save_state()
+                if removed:
+                    self.ensure_monitors()
+                return self.send(chat_id, "已解除话题映射；该话题下次发消息时会创建新的 side session。"
+                                 if removed else "未找到该话题的映射。")
+            if not entries:
+                return self.send(chat_id, "当前是主对话（General），尚无已记录的侧边话题。")
+            lines = [f"侧边话题（{len(entries)}）："]
+            lines.extend(f"• {esc(item.get('title') or key)} · {esc(item.get('status') or 'open')} · ID {key}"
+                         for key, item in sorted(entries.items()))
+            return self.send(chat_id, chr(10).join(lines))
+        parts = arg.strip().lower().split()
+        if parts and parts[0] in ("clear", "unbind", "解除", "清理"):
+            with self.lock:
+                topics = (self.state.get("topic_chats", {}).get(self.profile, {})
+                          .get(str(chat_id), {}))
+                removed = topics.pop(str(thread_id), None)
+                self.save_state()
+            if removed:
+                self.ensure_monitors()
+            return self.send(chat_id, "已解除此话题的会话映射；下次发消息时会创建新的 side session。"
+                             if removed else "此话题当前没有会话映射。")
+        cs = self.chat_state(chat_id)
+        self.send(chat_id, f"当前为侧边话题：<b>{esc(cs.get('title') or thread_id)}</b>\n"
+                           f"话题 ID：<code>{thread_id}</code> · 状态："
+                           f"{esc(cs.get('status') or 'open')}\n"
+                           "使用 /topic clear 可解除此话题映射。")
 
     def _sessions(self):
         with self.muse.gw() as g:
@@ -2698,6 +3030,14 @@ class Bot:
         self.show_chats(chat_id, None, 0)
 
     def show_chats(self, chat_id, mid, page, from_panel=False):
+        if self.current_thread_id(chat_id) is None:
+            text = ("General 固定绑定 Muse 主对话，不能切换为 side session。"
+                    "请在 Telegram 侧边栏手动新建话题，机器人会为该话题创建独立会话。")
+            rows = [[panel.action(self, "查看侧边话题映射", "topic", back="chats")]]
+            if from_panel:
+                return panel.card(self, chat_id, mid, "<b>聊天管理</b>\n\n" + text,
+                                  rows, "home")
+            return self.send(chat_id, text, keyboard(rows), html=False)
         rows = self._sessions()
         cur = self.chat_state(chat_id)["session_id"]
         pages = max(1, (len(rows) + CHATS_PAGE - 1) // CHATS_PAGE)
@@ -2729,6 +3069,8 @@ class Bot:
         self.show_chats(chat_id, mid, page, from_panel)
 
     def cb_open(self, chat_id, mid, session_id, title, from_panel=False):
+        if self.current_thread_id(chat_id) is None:
+            return self.send(chat_id, "General 固定为主对话；只有侧边话题可以绑定 side session。")
         self.set_chat(chat_id, session_id, title)
         if from_panel:
             return panel.card(self, chat_id, mid, f"💬 已切换到<b>{esc(title)}</b>。直接发消息即可聊天。",
@@ -2794,9 +3136,13 @@ class Bot:
             self.send(chat_id, "📤 已取消归档。")
 
     def cmd_archive(self, chat_id, arg, **_):
+        thread_id = self.current_thread_id(chat_id)
         if self._session_op(chat_id, "archive"):
-            self.set_chat(chat_id, None, "主聊天")
-            self.send(chat_id, "🗄 已归档，已回到主聊天。")
+            if thread_id is not None:
+                self.set_chat(chat_id, None, self.chat_state(chat_id)["title"], thread_id)
+                self.send(chat_id, "🗄 已归档此侧边话题的 Muse 会话；下次发消息时会创建新的 side session。")
+            else:
+                self.send(chat_id, "🗄 已归档。")
 
     def cmd_delete(self, chat_id, arg, **_):
         cs = self._current_thread(chat_id)
@@ -3263,8 +3609,26 @@ class Bot:
     # -- background monitor --------------------------------------------------------
     def monitored_sessions(self):
         with self.lock:
-            chats = self.state["chats"].get(self.profile, {})
-            return {None} | {c.get("session_id") for c in chats.values() if c.get("session_id")}
+            topics = self.state.get("topic_chats", {}).get(self.profile, {})
+            topic_sessions = {topic.get("session_id") for entries in topics.values()
+                              for topic in entries.values() if topic.get("session_id")}
+            return {None} | topic_sessions
+
+    def session_routes(self, session_id):
+        with self.lock:
+            chats = self.state.get("chats", {}).get(self.profile, {})
+            topics = self.state.get("topic_chats", {}).get(self.profile, {})
+            routes = ([(int(chat), None, "主对话（General）") for chat, item in chats.items()
+                       if session_id is None and item.get("session_id") is None])
+            for chat, entries in topics.items():
+                for thread, item in entries.items():
+                    if item.get("session_id") == session_id:
+                        routes.append((int(chat), int(thread),
+                                       str(item.get("title") or f"话题 {thread}")))
+        routes = list(dict.fromkeys(routes))
+        if session_id is None and not routes and self.owner:
+            routes.append((self.owner, None, "主对话（General）"))
+        return routes
 
     def ensure_monitors(self, restart=False):
         if self.sync or self.stopping:
@@ -3345,11 +3709,9 @@ class Bot:
         if self.session_busy(session_id):
             return
         top = max((e.get("seq") or 0 for e in evs), default=0)
-        with self.lock:
-            chats = self.state["chats"].get(self.profile, {}).copy()
-        targets = [int(c) for c, st in chats.items() if st.get("session_id") == session_id]
-        if not targets and self.owner:
-            targets = [self.owner]
+        routes = self.session_routes(session_id)
+        target_chats = {chat for chat, _thread, _title in routes}
+        targets = routes
         if not targets:
             return
 
@@ -3397,18 +3759,27 @@ class Bot:
         if writing:                 # still being written: pick it up once complete
             top = min(e.get("seq") or 0 for e in writing) - 1
             new = [e for e in new if (e.get("seq") or 0) <= top]
+        user_seqs = sorted(e.get("seq") or 0 for e in evs
+                           if e.get("event_name") == "message.user")
+
+        def turn_of(seq):
+            earlier = [user_seq for user_seq in user_seqs if user_seq < seq]
+            return earlier[-1] if earlier else seq
+
         media = media_from_events(evs, boundary, top)
-        new = [e for e in new if not all(
-            self.ledger_sent(session_id, e.get("seq"), chat_id=chat_id) for chat_id in targets)]
+        with self.lock:
+            claimed_media = set(self.state.get("sent_media", []))
         media = [(seq, resource) for seq, resource in media if not all(
-            self.ledger_sent(session_id, seq, chat_id=chat_id) for chat_id in targets)]
+            self.media_key(chat_id, session_id, seq, resource, turn_seq=turn_of(seq))
+            in claimed_media for chat_id in target_chats)]
+        new = [e for e in new if not all(
+            self.ledger_sent(session_id, e.get("seq"), chat_id=chat_id)
+            for chat_id in target_chats)]
         if not new and not media:
             # Do not advance past a sequence that may become visible in history later.
             return
-        title = "主聊天"
-        if session_id:
-            title = next((st.get("title") for st in chats.values()
-                          if st.get("session_id") == session_id and st.get("title")), "分支聊天")
+        title = next((route_title for _chat, _thread, route_title in targets),
+                     "主对话（General）" if session_id is None else "侧边话题")
         items = sorted([(e.get("seq") or 0, 0, "text", e) for e in new]
                        + [(q, 1, "media", r) for q, r in media], key=lambda x: (x[0], x[1]))
         media_by_seq = collections.defaultdict(list)
@@ -3417,13 +3788,6 @@ class Bot:
         # Media claims are scoped to a turn (the user seq that opened it), the
         # same key the live/finish paths use; without it a same-named file
         # rebuilt in a later turn would be suppressed here forever.
-        user_seqs = sorted(e.get("seq") or 0 for e in evs
-                           if e.get("event_name") == "message.user")
-
-        def turn_of(seq):
-            earlier = [u for u in user_seqs if u < seq]
-            return earlier[-1] if earlier else seq
-
         def mark_media_delivered(chat_id, seq, resource, turn_seq, resources):
             if not self.media_sent(chat_id, session_id, seq, resource, turn_seq=turn_seq):
                 return
@@ -3434,16 +3798,17 @@ class Bot:
                 self.mark_ledger_sent(session_id, seq, chat_id=chat_id, complete=True)
 
         for seq, _o, kind, val in items:
-            for chat_id in targets:
-                if self.ledger_sent(session_id, seq, chat_id=chat_id):
+            for chat_id, thread_id, route_title in targets:
+                if kind == "text" and self.ledger_sent(session_id, seq, chat_id=chat_id):
                     continue
-                here = self.chat_state(chat_id)["session_id"] == session_id
+                here = self.chat_state(chat_id, thread_id)["session_id"] == session_id
                 if kind == "media":
                     turn_seq = turn_of(seq)
                     resources = tuple(media_by_seq[seq])
                     self._queue_send_media(
                         chat_id, session_id, seq, val,
                         prefix="" if here else f"Muse · {title}: ", turn_seq=turn_seq,
+                        thread_id=thread_id,
                         on_complete=lambda chat_id=chat_id, seq=seq, val=val,
                         turn_seq=turn_seq, resources=resources: mark_media_delivered(
                             chat_id, seq, val, turn_seq, resources))
@@ -3453,31 +3818,39 @@ class Bot:
                                                              self.cb("open", session_id, title))]])
                 self.send_md(chat_id, f"💬 Muse · {title}:\n\n{text}", markup,
                              _ledger={"profile": self.profile, "session_id": session_id,
-                                      "seq": seq})
+                                      "seq": seq}, thread_id=thread_id)
         for seq, resources in media_by_seq.items():
-            for chat_id in targets:
+            for chat_id, _thread_id, _route_title in targets:
                 if all(self.media_sent(chat_id, session_id, seq, resource,
                                        turn_seq=turn_of(seq))
                        for resource in resources):
                     self.mark_ledger_sent(session_id, seq, chat_id=chat_id, complete=True)
 
-    def watch_event(self, ev):
+    def watch_event(self, ev, chat_id=None, thread_id=None):
         if not self.state.get("watch"):
             return
         line = watch_line(ev)
         if line:
             with self.lock:
-                self.watch_buf.append(line)
+                self.watch_buf.append((chat_id, thread_id, line))
 
     def flush_watch(self, force=False):
         with self.lock:
             if not self.watch_buf or (not force and self.clock() - self.watch_last < WATCH_FLUSH):
                 return
-            lines, self.watch_buf = self.watch_buf, []
+            entries, self.watch_buf = self.watch_buf, []
             self.watch_last = self.clock()
-        if len(lines) > 20:
-            lines = lines[:20] + [f"（另有 {len(lines) - 20} 条进度）"]
-        self.notify("\n".join(lines), silent=True, html=False)
+        grouped = collections.defaultdict(list)
+        for chat_id, thread_id, line in entries:
+            grouped[(chat_id, thread_id)].append(line)
+        for (chat_id, thread_id), lines in grouped.items():
+            if len(lines) > 20:
+                lines = lines[:20] + [f"（另有 {len(lines) - 20} 条进度）"]
+            text = "\n".join(lines)
+            if chat_id is None:
+                self.notify(text, silent=True, html=False)
+            else:
+                self.send(chat_id, text, silent=True, html=False, thread_id=thread_id)
 
     # -- main loop -------------------------------------------------------------
     def cleanup_stale_status(self):
@@ -3485,10 +3858,12 @@ class Bot:
         saved = dict(self.state.get("status_msgs") or {})
         if not saved:
             return
-        for chat, mid in saved.items():
+        for route, mid in saved.items():
+            chat, _, thread_id = str(route).partition(":")
             try:
                 self.api.call("deleteMessage", chat_id=int(chat), message_id=mid)
-                log.info("cleaned stale status message chat=%s id=%s", chat, mid)
+                log.info("cleaned stale status message chat=%s thread=%s id=%s",
+                         chat, thread_id or None, mid)
             except Exception as e:  # noqa: BLE001 - it is fine if it is already gone
                 log.debug("stale status already gone chat=%s: %s", chat, e)
         self.state["status_msgs"] = {}
@@ -3499,6 +3874,55 @@ class Bot:
             self.api.call("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
         except Exception as e:  # noqa: BLE001
             log.warning("setMyCommands failed: %s", e)
+
+    def configure_private_topics(self, me=None):
+        """Best-effort Bot API 10.5 defaults; topic support never gates startup."""
+        status = {"enabled": False, "sidebar": False, "allows_users_to_create_topics": False}
+        get_me = getattr(self.api, "get_me", None)
+
+        def read_me():
+            return get_me() if get_me else self.api.call("getMe")
+
+        try:
+            me = me if isinstance(me, dict) else read_me()
+            status.update(enabled=me.get("has_topics_enabled") is True,
+                          sidebar=me.get("has_topic_sidebar") is True,
+                          allows_users_to_create_topics=(
+                              me.get("allows_users_to_create_topics") is True))
+            if not (status["enabled"] and status["sidebar"]
+                    and status["allows_users_to_create_topics"]):
+                setter = getattr(self.api, "set_my_settings", None)
+                if setter:
+                    setter(has_topics_enabled=True, allows_users_to_create_topics=True,
+                           has_topic_sidebar=True)
+                else:
+                    self.api.call("setMySettings", has_topics_enabled=True,
+                                  allows_users_to_create_topics=True, has_topic_sidebar=True)
+                me = read_me()
+                status.update(enabled=me.get("has_topics_enabled") is True,
+                              sidebar=me.get("has_topic_sidebar") is True,
+                              allows_users_to_create_topics=(
+                                  me.get("allows_users_to_create_topics") is True))
+            status["configured"] = bool(status["enabled"] and status["sidebar"]
+                                        and status["allows_users_to_create_topics"])
+            if not status["configured"]:
+                status["message"] = "Telegram 未确认私聊话题和侧边栏均已启用；继续以 Main 模式运行。"
+                log.warning("private topic mode not confirmed by Bot API: %s", status)
+            else:
+                log.info("private topic mode and sidebar enabled")
+        except Exception as error:  # noqa: BLE001 - old Bot API / 400 must not stop the bot
+            status["configured"] = False
+            status["error"] = str(error)[:300]
+            status["message"] = "Telegram 私聊话题设置不可用，已降级为普通 Main 私聊。"
+            log.warning("cannot enable Telegram private topics; continuing in Main mode: %s", error)
+        status["checked_at"] = self.clock()
+        with self.lock:
+            self.state["topic_settings"] = status
+            try:
+                self.save_state()
+            except OSError as error:
+                log.warning("cannot persist Telegram topic settings state: %s", error)
+        return status
 
     def poll_once(self, offset, sleep=time.sleep):
         """One getUpdates round; returns (new_offset, backoff_hint). Never raises."""
@@ -3530,7 +3954,9 @@ class Bot:
         return offset, 0
 
     def run(self):
-        me = self.api.call("getMe")
+        get_me = getattr(self.api, "get_me", None)
+        me = get_me() if get_me else self.api.call("getMe")
+        self.configure_private_topics(me)
         log.info("bot @%s up (muse-cli %s, profile %s, owner %s, %d allowed)",
                  me.get("username"), __version__, self.profile, self.owner, len(self.allowed))
         self.cleanup_stale_status()
@@ -3626,14 +4052,25 @@ class Monitor(threading.Thread):
         pend = pending_approvals(ev)
         if pend:
             try:
-                self.bot.on_pending(pend)
+                routes = self.bot.session_routes(self.session_id)
+                if routes:
+                    chat_id, thread_id, _title = routes[0]
+                    self.bot.on_pending(pend, chat_id, thread_id)
+                elif self.session_id is None:
+                    self.bot.on_pending(pend)
             except Exception as e:  # noqa: BLE001
                 log.warning("approvals: %s", e)
         if self._scoped_progress(ev):
             now = time.monotonic()
             self.last_progress = now
             self.dirty_at = self.dirty_at or now
-        self.bot.watch_event(ev)
+        session_routes = getattr(self.bot, "session_routes", None)
+        routes = session_routes(self.session_id) if session_routes else []
+        if routes:
+            chat_id, thread_id, _title = routes[0]
+            self.bot.watch_event(ev, chat_id, thread_id)
+        elif self.session_id is None:
+            self.bot.watch_event(ev)
         return self.stop_ev.is_set()
 
     def tick(self):
@@ -3706,6 +4143,7 @@ def pair(api, code, timeout=600, out=print, sleep=time.sleep):
                 uid = m["from"]["id"]
                 try:
                     api.call("sendMessage", chat_id=m["chat"]["id"],
+                             **_thread_params(resolve_private_topic_thread_id(m)),
                              text="✅ 已与 Muse 配对，现在可以给机器人发消息了。")
                     api.call("getUpdates", offset=offset, timeout=0, _http_timeout=15)
                 except Exception:  # noqa: BLE001
@@ -3861,10 +4299,20 @@ def cmd_tg_status(args):
                 bot=conf.get("bot_username"), auto_approve=st.get("auto_approve", True),
                 auto_allow_once=_on_off_state(st.get("auto_allow_once", False), False),
                 watch=st.get("watch", False), muse_profile=st.get("profile") or backend.active_profile(),
+                private_topics=st.get("topic_settings", {
+                    "configured": False, "message": "机器人尚未运行或尚未检查 Bot API 10.5 设置。"}),
+                topic_chats=(st.get("topic_chats") or {}).get(
+                    st.get("profile") or backend.active_profile(), {}),
                 chats=(st.get("chats") or {}).get(st.get("profile") or backend.active_profile()))
     if conf.get("token") and not args.offline:
         try:
-            info["bot"] = "@" + TelegramAPI(conf["token"]).call("getMe", _http_timeout=15)["username"]
+            me = TelegramAPI(conf["token"]).call("getMe", _http_timeout=15)
+            info["bot"] = "@" + me["username"]
+            info["topic_capabilities"] = {
+                "has_topics_enabled": me.get("has_topics_enabled"),
+                "has_topic_sidebar": me.get("has_topic_sidebar"),
+                "allows_users_to_create_topics": me.get("allows_users_to_create_topics"),
+            }
             info["token_ok"] = True
         except Exception as e:  # noqa: BLE001
             info["token_ok"] = False

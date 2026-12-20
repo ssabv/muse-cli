@@ -22,7 +22,7 @@ UPLOAD_LIMIT = 49 * 1024 * 1024    # bots may send up to 50 MB
 DOWNLOAD_LIMIT = 20 * 1024 * 1024  # bots may fetch up to 20 MB
 PHOTO_LIMIT = 10 * 1024 * 1024     # sendPhoto takes photos up to 10 MB
 SEND_METHODS = {"document": "sendDocument", "photo": "sendPhoto", "video": "sendVideo",
-                "audio": "sendAudio"}
+                "audio": "sendAudio", "voice": "sendVoice"}
 _POST_GRACE = 10           # slack past the HTTP timeout for a pooled worker to return
 
 
@@ -135,10 +135,59 @@ class TelegramAPI:
         """Schedule an obsolete preview update that may coalesce while queued."""
         return self.call(method, _replaceable=True, _replaceable_key=replace_key, **params)
 
-    def send_file(self, chat_id, filename, data, caption=None, kind="document", **params):
-        """sendDocument / sendPhoto / sendVideo / sendAudio with an in-memory file (multipart)."""
+    def get_me(self, **params):
+        """Return getMe's complete BotFullInfo payload without filtering new fields."""
+        return self.call("getMe", **params)
+
+    def set_my_settings(self, *, has_topics_enabled=None, allows_users_to_create_topics=None,
+                        has_topic_sidebar=None, can_read_all_group_messages=None, **params):
+        settings = {
+            "has_topics_enabled": has_topics_enabled,
+            "allows_users_to_create_topics": allows_users_to_create_topics,
+            "has_topic_sidebar": has_topic_sidebar,
+            "can_read_all_group_messages": can_read_all_group_messages,
+        }
+        settings.update(params)
+        return self.call("setMySettings", **settings)
+
+    def send_message(self, chat_id, text, *, message_thread_id=None, **params):
+        return self.call("sendMessage", chat_id=chat_id, text=text,
+                         message_thread_id=message_thread_id, **params)
+
+    def send_chat_action(self, chat_id, action, *, message_thread_id=None, **params):
+        return self.call("sendChatAction", chat_id=chat_id, action=action,
+                         message_thread_id=message_thread_id, **params)
+
+    def send_message_draft(self, chat_id, draft_id, text, *, message_thread_id=None, **params):
+        return self.call("sendMessageDraft", chat_id=chat_id, draft_id=draft_id, text=text,
+                         message_thread_id=message_thread_id, **params)
+
+    def send_photo(self, chat_id, photo, *, message_thread_id=None, **params):
+        return self.send_file(chat_id, getattr(photo, "name", "photo"), photo, kind="photo",
+                              message_thread_id=message_thread_id, **params)
+
+    def send_document(self, chat_id, document, *, message_thread_id=None, **params):
+        return self.send_file(chat_id, getattr(document, "name", "document"), document,
+                              kind="document", message_thread_id=message_thread_id, **params)
+
+    def send_voice(self, chat_id, voice, *, message_thread_id=None, **params):
+        return self.send_file(chat_id, getattr(voice, "name", "voice.ogg"), voice,
+                              kind="voice", message_thread_id=message_thread_id, **params)
+
+    def send_audio(self, chat_id, audio, *, message_thread_id=None, **params):
+        return self.send_file(chat_id, getattr(audio, "name", "audio"), audio, kind="audio",
+                              message_thread_id=message_thread_id, **params)
+
+    def send_video(self, chat_id, video, *, message_thread_id=None, **params):
+        return self.send_file(chat_id, getattr(video, "name", "video"), video, kind="video",
+                              message_thread_id=message_thread_id, **params)
+
+    def send_file(self, chat_id, filename, data, caption=None, kind="document",
+                  message_thread_id=None, **params):
+        """sendDocument / sendPhoto / sendVideo / sendAudio / sendVoice as multipart."""
         method = SEND_METHODS[kind]
-        fields = {"chat_id": chat_id, "caption": (caption or "")[:CAPTION_LIMIT] or None, **params}
+        fields = {"chat_id": chat_id, "caption": (caption or "")[:CAPTION_LIMIT] or None,
+                  "message_thread_id": message_thread_id, **params}
         body, ctype = multipart({k: v for k, v in fields.items() if v is not None},
                                 kind, filename, data)
         return self.throttler.execute(

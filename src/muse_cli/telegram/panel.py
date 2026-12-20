@@ -9,7 +9,7 @@ HELP = """<b>Telegram 上的 Muse</b>
 直接发消息即可在当前会话和 Muse 聊天。发送照片或文件会保存到 Muse 的系统文件目录 <code>telegram-inbox/</code>，并通知 Muse。
 
 <b>会话</b>
-/chats 切换聊天 · /main 回到主聊天 · /new [标题] 新建聊天
+/chats 切换侧边会话 · /main 查看主对话 · /new [标题]（仅侧边话题）重置会话 · /topics 查看话题映射 · /topic clear [ID] 解除映射
 /history [条数] 历史消息 · /unread 未读消息数 · /stop 停止当前任务
 /rename &lt;标题&gt; 重命名 · /pin 置顶 · /unpin 取消置顶 · /archive 归档 · /unarchive 取消归档 · /delete 删除
 
@@ -71,13 +71,14 @@ def prompt(bot, chat_id, uid, key, target):
     if key == "raw" and uid != bot.owner:
         return
     profile, sid = bot.profile, bot.chat_state(chat_id)["session_id"]
+    route_key = bot.route_key(chat_id, bot.current_thread_id(chat_id))
     if target and target != (profile, sid):
         return bot.send(chat_id, "当前聊天已切换，请在面板中重新选择聊天。")
     text = f"{PROMPT_TITLE} · {FIELDS[key][0]}\n请回复这条提示填写。"
     markup = {"force_reply": True} if chat_id == uid else None
     prompt_id = bot.send(chat_id, text, markup, html=False)
     with bot.lock:
-        bot.panel_prompts[chat_id, uid] = (prompt_id, profile, sid, key, bot.clock() + 300)
+        bot.panel_prompts[route_key, uid] = (prompt_id, profile, sid, key, bot.clock() + 300)
 
 
 def take_reply(bot, chat_id, uid, msg):
@@ -85,9 +86,10 @@ def take_reply(bot, chat_id, uid, msg):
     if not (parent.get("text") or "").startswith(PROMPT_TITLE + " · "):
         return False
     with bot.lock:
-        request = bot.panel_prompts.get((chat_id, uid))
+        route_key = bot.route_key(chat_id, bot.current_thread_id(chat_id))
+        request = bot.panel_prompts.get((route_key, uid))
         if request and request[0] == parent.get("message_id"):
-            del bot.panel_prompts[chat_id, uid]
+            del bot.panel_prompts[route_key, uid]
         else:
             request = None
     if not request:
@@ -149,7 +151,15 @@ def show(bot, chat_id, mid, page, uid):
         return card(bot, chat_id, mid, "<b>系统文件</b>", rows, "tools")
     if page == "thread":
         chat = bot.chat_state(chat_id)
-        rows = [[action(bot, "未读消息", "unread", back=page)]]
+        thread_id = bot.current_thread_id(chat_id)
+        if thread_id is None:
+            title = "主对话（General） · session_id=None"
+            rows = [[action(bot, "未读消息", "unread", back=page)],
+                    [action(bot, "查看侧边话题", "topic", back=page)]]
+        else:
+            title = f"侧边话题 · {chat.get('title') or thread_id} · ID {thread_id}"
+            rows = [[action(bot, "未读消息", "unread", back=page),
+                     action(bot, "解除话题映射", "topic", "clear", page)]]
         if chat["session_id"]:
             target = (bot.profile, chat["session_id"])
             def manage(label, name):
@@ -160,7 +170,7 @@ def show(bot, chat_id, mid, page, uid):
                 [manage("置顶", "pin"), manage("取消置顶", "unpin")],
                 [manage("归档", "archive"), manage("取消归档", "unarchive")],
             ])
-        return card(bot, chat_id, mid, "<b>当前聊天</b> · " + esc(chat["title"]), rows, "chats")
+        return card(bot, chat_id, mid, "<b>当前聊天</b> · " + esc(title), rows, "chats")
     if page == "upgrade":
         if uid != bot.owner or chat_id != uid:
             return
@@ -193,8 +203,11 @@ def show(bot, chat_id, mid, page, uid):
 
     chat = bot.chat_state(chat_id)
     turn = bot.active_turn(chat_id)
+    route_title = (f"侧边话题 · {chat.get('title') or chat.get('thread_id')} · ID "
+                   f"{chat.get('thread_id')}" if chat.get("thread_id") is not None
+                   else "主对话（General）")
     text = ("<b>Muse 管理面板</b>\n\n"
-            f"💬 当前聊天：{esc((chat.get('title') or '未命名')[:120])}\n"
+            f"💬 当前聊天：{esc(route_title[:160])}\n"
             f"⏱ 本聊天任务：{esc(turn.status) if turn else '空闲'}\n"
             f"🔐 自动审批：{'已开启' if bot.auto_approve else '已关闭'}\n\n"
             "直接发消息与 Muse 聊天。")

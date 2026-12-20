@@ -283,11 +283,18 @@ def msg(text=None, user=OWNER, **extra):
     return {"update_id": next(_uid), "message": m}
 
 
-def press(env, label, user=OWNER):
+def press(env, label, user=OWNER, thread_id=None):
     data = env.tg.buttons()[label]
+    message = {"message_id": 1, "chat": {"id": user, "type": "private"}}
+    if thread_id is not None:
+        message.update(is_topic_message=True, message_thread_id=thread_id)
     env.bot.handle_update({"update_id": next(_uid), "callback_query": {
         "id": "cq", "from": {"id": user}, "data": data,
-        "message": {"message_id": 1, "chat": {"id": user, "type": "private"}}}})
+        "message": message}})
+
+
+def topic_msg(text=None, thread_id=42, user=OWNER, **extra):
+    return msg(text, user=user, is_topic_message=True, message_thread_id=thread_id, **extra)
 
 
 def _wait_until(predicate, timeout=1.0):
@@ -340,7 +347,7 @@ def test_management_panel_is_opt_in(env):
     assert not env.tg.buttons()
     env.bot.handle_update(msg("/menu"))
     home = env.tg.sent()[-1]
-    assert "Muse 管理面板" in home["text"] and "当前聊天：主聊天" in home["text"]
+    assert "Muse 管理面板" in home["text"] and "当前聊天：主对话（General）" in home["text"]
     assert set(env.tg.buttons()) >= {"💬 聊天管理", "🔐 待审批", "📁 最近文件", "⚙️ 设置", "收起面板"}
     before = len(env.tg.calls)
     env.bot.handle_update(msg("继续聊天"))
@@ -374,26 +381,28 @@ def test_panel_approval_and_chat_switch(env):
     assert env.s.decided == [("a1", "deny")]
     press(env, "🏠 主面板")
     press(env, "💬 聊天管理")
+    env.bot.handle_update(topic_msg("/menu"))
+    press(env, "💬 聊天管理", thread_id=42)
     press(env, "🆕 新建聊天")
-    sid = env.bot.chat_state(OWNER)["session_id"]
+    sid = env.bot.chat_state(OWNER, 42)["session_id"]
     assert sid
-    env.bot.handle_update(msg("在新聊天中说话"))
+    env.bot.handle_update(topic_msg("在新聊天中说话"))
     assert env.s.sent_texts[-1] == (sid, "在新聊天中说话")
 
 
 def test_panel_prompt_only_accepts_an_addressed_reply(env):
-    env.bot.handle_update(msg("/new 旧标题"))
-    env.bot.handle_update(msg("/menu"))
-    press(env, "💬 聊天管理")
-    press(env, "当前聊天设置")
-    press(env, "✏️ 重命名")
+    env.bot.handle_update(topic_msg("/new 旧标题"))
+    env.bot.handle_update(topic_msg("/menu"))
+    press(env, "💬 聊天管理", thread_id=42)
+    press(env, "当前聊天设置", thread_id=42)
+    press(env, "✏️ 重命名", thread_id=42)
     prompt_id = env.tg.next_id - 1
     prompt = {"message_id": prompt_id, "text": env.tg.messages[prompt_id]["text"]}
-    env.bot.handle_update(msg("帮我总结一下"))
+    env.bot.handle_update(topic_msg("帮我总结一下"))
     assert env.s.sent_texts[-1][1] == "帮我总结一下"
-    assert env.bot.chat_state(OWNER)["title"] == "旧标题"
-    env.bot.handle_update(msg("新标题", reply_to_message=prompt))
-    assert env.bot.chat_state(OWNER)["title"] == "新标题"
+    assert env.bot.chat_state(OWNER, 42)["title"] == "旧标题"
+    env.bot.handle_update(topic_msg("新标题", reply_to_message=prompt))
+    assert env.bot.chat_state(OWNER, 42)["title"] == "新标题"
     assert len(env.s.sent_texts) == 1
 
 
@@ -411,13 +420,13 @@ def test_panel_file_prompt_accepts_an_absolute_path_with_spaces(env):
 
 
 def test_old_panel_action_cannot_archive_another_chat(env):
-    env.bot.handle_update(msg("/new A"))
-    env.bot.handle_update(msg("/menu"))
-    press(env, "💬 聊天管理")
-    press(env, "当前聊天设置")
-    env.bot.handle_update(msg("/new B"))
-    press(env, "归档")
-    assert env.bot.chat_state(OWNER)["title"] == "B"
+    env.bot.handle_update(topic_msg("/new A"))
+    env.bot.handle_update(topic_msg("/menu"))
+    press(env, "💬 聊天管理", thread_id=42)
+    press(env, "当前聊天设置", thread_id=42)
+    env.bot.handle_update(topic_msg("/new B"))
+    press(env, "归档", thread_id=42)
+    assert env.bot.chat_state(OWNER, 42)["title"] == "B"
     assert not any(op == "session.archive" for op, _ in env.s.ops)
 
 
@@ -735,41 +744,42 @@ def test_chats_paginate_and_switch(env):
     for i in range(10):
         env.s.sessions.append({"session_id": f"S{i}", "title": f"chat {i}", "is_thread": True,
                                "pinned": i == 3, "updated_at_ms": 10**12 + i * 3600000})
-    env.bot.handle_update(msg("/chats"))
+    env.bot.handle_update(topic_msg("/chats"))
     b = env.tg.buttons()
-    assert "💬 主聊天 ✓" in b and "下一页 ▶" in b
+    assert "💬 主聊天" in b and "下一页 ▶" in b
     assert list(b)[1] == "📌 chat 3"           # pinned first
-    press(env, "下一页 ▶")
+    press(env, "下一页 ▶", thread_id=42)
     assert "◀ 上一页" in env.tg.buttons()
-    env.bot.handle_update(msg("/chats"))
-    press(env, "chat 9")
-    assert env.bot.chat_state(OWNER)["session_id"] == "S9"
-    env.bot.handle_update(msg("hello side chat"))
+    env.bot.handle_update(topic_msg("/chats"))
+    press(env, "chat 9", thread_id=42)
+    assert env.bot.chat_state(OWNER, 42)["session_id"] == "S9"
+    env.bot.handle_update(topic_msg("hello side chat"))
     assert env.s.sent_texts[-1] == ("S9", "hello side chat")
-    env.bot.handle_update(msg("/main"))
-    env.bot.handle_update(msg("back"))
-    assert env.s.sent_texts[-1] == (None, "back")
+    env.bot.handle_update(topic_msg("/main"))
+    env.bot.handle_update(topic_msg("back"))
+    assert env.s.sent_texts[-1] == ("S9", "back")
     # persisted across restarts
     bot2 = tgbot.Bot(FakeTelegram(), muse=tgbot.Muse(connector=env.s.connect), sync=True)
     assert bot2.chat_state(OWNER)["session_id"] is None
+    assert bot2.chat_state(OWNER, 42)["session_id"] == "S9"
 
 
 def test_new_rename_archive_delete(env):
-    env.bot.handle_update(msg("/new trip planning"))
-    sid = env.bot.chat_state(OWNER)["session_id"]
+    env.bot.handle_update(topic_msg("/new trip planning"))
+    sid = env.bot.chat_state(OWNER, 42)["session_id"]
     assert sid and env.s.sessions[-1]["title"] == "trip planning"
-    env.bot.handle_update(msg("/rename Japan trip"))
+    env.bot.handle_update(topic_msg("/rename Japan trip"))
     assert ("session.rename", {"session_id": sid, "title": "Japan trip"}) in env.s.ops
-    assert env.bot.chat_state(OWNER)["title"] == "Japan trip"
-    env.bot.handle_update(msg("/pin"))
+    assert env.bot.chat_state(OWNER, 42)["title"] == "Japan trip"
+    env.bot.handle_update(topic_msg("/pin"))
     assert env.s.ops[-1][0] == "session.pin"
-    env.bot.handle_update(msg("/delete"))
+    env.bot.handle_update(topic_msg("/delete"))
     assert "🗑 确认删除" in env.tg.buttons()
-    press(env, "🗑 确认删除")
+    press(env, "🗑 确认删除", thread_id=42)
     assert env.s.ops[-1] == ("session.delete", {"method": "/api/session/delete", "session_id": sid})
-    assert env.bot.chat_state(OWNER)["session_id"] is None
-    env.bot.handle_update(msg("/archive"))
-    assert "分支聊天" in env.tg.sent()[-1]["text"]
+    assert env.bot.chat_state(OWNER, 42)["session_id"] is None
+    env.bot.handle_update(topic_msg("/archive"))
+    assert "已归档此侧边话题" in env.tg.sent()[-1]["text"]
 
 
 def test_history(env):
@@ -1370,8 +1380,8 @@ def test_stop_during_turn(env):
 
 
 def test_stop_in_side_chat_and_idle(env):
-    env.bot.set_chat(OWNER, "T7", "side")
-    env.bot.handle_update(msg("/stop"))
+    env.bot.set_chat(OWNER, "T7", "side", thread_id=42)
+    env.bot.handle_update(topic_msg("/stop"))
     assert env.s.cancels == [{"session_id": "T7"}]
 
 
@@ -1379,7 +1389,7 @@ def test_queue_while_busy(env):
     import threading
 
     bot = env.bot
-    original = tgbot.Turn(bot, OWNER, None, "main chat")
+    original = tgbot.Turn(bot, OWNER, "T6", "main chat", thread_id=42)
     original.profile = bot.profile
     bot.register_turn(original)
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
@@ -1398,18 +1408,18 @@ def test_queue_while_busy(env):
         if len([t for t, *_ in dispatched if t.finished]) == 2:
             finished.set()
 
-    bot.set_chat(OWNER, "T7", "bound chat")
+    bot.set_chat(OWNER, "T7", "bound chat", thread_id=42)
     env.bot.run_turn = run_turn
-    bot.handle_update(msg("interjection one"))
-    bot.handle_update(msg("interjection two"))
+    bot.handle_update(topic_msg("interjection one"))
+    bot.handle_update(topic_msg("interjection two"))
     assert started.wait(5)
-    assert len(dispatched) == 2 and not bot.queues[OWNER]
-    assert bot.turns[OWNER] is dispatched[-1][0]
+    assert len(dispatched) == 2 and not bot.queues[(OWNER, 42)]
+    assert bot.turns[(OWNER, 42)] is dispatched[-1][0]
     assert all(item[3:] == ("T7", "bound chat") for item in dispatched)
     assert original in bot.inflight_turns
     release.set()
     assert finished.wait(5)
-    assert bot.active_turn(OWNER) is original
+    assert bot.active_turn(OWNER, 42) is original
     bot.unregister_turn(original)
 
 
@@ -1747,7 +1757,7 @@ def test_invalid_candidate_cookies_do_not_replace_working_login(env):
 
 def test_queued_message_keeps_enqueue_time_profile_and_session(env, monkeypatch):
     bot = env.bot
-    bot.set_chat(OWNER, "original-session", "Original title")
+    bot.set_chat(OWNER, "original-session", "Original title", thread_id=42)
     profile = bot.profile
     dispatched = []
 
@@ -1757,10 +1767,11 @@ def test_queued_message_keeps_enqueue_time_profile_and_session(env, monkeypatch)
     monkeypatch.setattr(bot, "run_turn", capture)
     drain = bot._drain
     monkeypatch.setattr(bot, "_drain", lambda chat_id: None)
-    bot.enqueue(OWNER, ("text", "queued text", 123.0))
+    with bot.route_context(OWNER, 42):
+        bot.enqueue(OWNER, ("text", "queued text", 123.0))
     monkeypatch.setattr(bot, "_drain", drain)
-    bot.set_chat(OWNER, "later-session", "Later title")
-    bot._drain(OWNER)
+    bot.set_chat(OWNER, "later-session", "Later title", thread_id=42)
+    bot._drain((OWNER, 42))
     assert dispatched == [(profile, "original-session", "Original title", "queued text")]
 
 

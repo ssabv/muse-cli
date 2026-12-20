@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 from types import SimpleNamespace
@@ -6,7 +7,8 @@ import pytest
 
 from muse_cli.telegram import tgbot
 from muse_cli.telegram.tgapi import TelegramAPI, TelegramError
-from test_telegram import OWNER, TOKEN, FakeTelegram, env, home, msg, topic_msg
+from test_telegram import (APPROVAL, OWNER, TOKEN, FakeTelegram, env, home, msg, press,
+                           snapshot, topic_msg)
 
 
 @pytest.mark.parametrize(("fields", "expected"), [
@@ -141,10 +143,86 @@ def test_general_new_is_fixed_and_topic_new_rebinds(env):
 
 def test_general_can_unbind_a_recorded_topic_mapping(env):
     env.bot.ensure_topic_session(OWNER, 42, "mapped")
+    env.bot.remember_main_chat(OWNER)
     assert env.bot.chat_state(OWNER, 42)["session_id"]
     env.bot.handle_update(msg("/topic clear 42"))
     assert env.bot.chat_state(OWNER, 42)["session_id"] is None
+    assert env.bot.session_routes(None) == [(OWNER, None, "主对话（General）")]
     assert "已解除话题映射" in env.tg.sent()[-1]["text"]
+
+
+def test_non_owner_main_dm_is_tracked_for_background_approval_and_watch(env):
+    user_id = 2002
+    env.bot.conf["allowed_user_ids"].append(user_id)
+    env.bot.handle_update(msg("/help", user=user_id))
+    assert env.bot.session_routes(None) == [(user_id, None, "主对话（General）")]
+    assert env.bot.state["dm_chats"][env.bot.profile][str(user_id)]
+
+    env.bot.seed_ledger(None, 100)
+    env.s.add(None, "message.assistant", "Main background reply")
+    env.bot.check_background(None)
+    sent = env.tg.sent("sendMessage")[-1]
+    assert sent["chat_id"] == user_id and "message_thread_id" not in sent
+    assert "Main background reply" in sent["text"]
+
+    env.bot.state["auto_approve"] = False
+    env.bot.on_pending([APPROVAL], user_id, None)
+    approval = env.tg.sent("sendMessage")[-1]
+    assert approval["chat_id"] == user_id and "Share info" in approval["text"]
+
+    env.bot.state["watch"] = True
+    env.bot.watch_event({"event": "delta.tool_start", "payload": {"tool_name": "builder"}},
+                        user_id, None)
+    env.bot.flush_watch(force=True)
+    watch = env.tg.sent("sendMessage")[-1]
+    assert watch["chat_id"] == user_id and "builder" in watch["text"]
+
+
+def test_main_monitor_broadcasts_pending_and_watch_to_each_active_dm(env, monkeypatch):
+    user_id = 2002
+    env.bot.conf["allowed_user_ids"].append(user_id)
+    env.bot.handle_update(msg("/help"))
+    env.bot.handle_update(msg("/help", user=user_id))
+    pending_routes, watch_routes = [], []
+    monkeypatch.setattr(
+        env.bot, "on_pending",
+        lambda _pend, chat_id=None, thread_id=None: pending_routes.append((chat_id, thread_id)),
+    )
+    monkeypatch.setattr(
+        env.bot, "watch_event",
+        lambda _event, chat_id=None, thread_id=None: watch_routes.append((chat_id, thread_id)),
+    )
+    monitor = tgbot.Monitor(env.bot, None)
+    monitor.on_record(snapshot(APPROVAL))
+    monitor.on_record(json.dumps({"event": "delta.tool_start",
+                                  "payload": {"tool_name": "builder"}}))
+    expected = {(OWNER, None), (user_id, None)}
+    assert set(pending_routes) == expected
+    assert set(watch_routes) == expected
+
+
+def test_main_monitor_auto_approval_notice_reaches_each_active_dm(env):
+    user_id = 2002
+    env.bot.conf["allowed_user_ids"].append(user_id)
+    env.bot.handle_update(msg("/help"))
+    env.bot.handle_update(msg("/help", user=user_id))
+    tgbot.Monitor(env.bot, None).on_record(snapshot(APPROVAL))
+    notices = [item for item in env.tg.sent() if "已自动审批" in item.get("text", "")]
+    assert {item["chat_id"] for item in notices} == {OWNER, user_id}
+    assert all("message_thread_id" not in item for item in notices)
+
+
+def test_side_panel_close_clears_prompt_by_route_key(env):
+    env.bot.handle_update(topic_msg("/new Planning"))
+    env.bot.handle_update(topic_msg("/menu"))
+    press(env, "💬 聊天管理", thread_id=42)
+    press(env, "当前聊天设置", thread_id=42)
+    press(env, "✏️ 重命名", thread_id=42)
+    key = (env.bot.route_key(OWNER, 42), OWNER)
+    assert key in env.bot.panel_prompts
+    press(env, "🏠 主面板", thread_id=42)
+    press(env, "收起面板", thread_id=42)
+    assert key not in env.bot.panel_prompts
 
 
 def test_topic_callback_and_background_reply_keep_thread(env):
@@ -214,6 +292,33 @@ def test_recorded_topic_title_is_used_for_first_side_session(env):
     env.bot.handle_update(topic_msg("please plan"))
     assert env.s.sessions[-1]["title"] == "Planning"
     assert env.bot.chat_state(OWNER, 42)["title"] == "Planning"
+
+
+def test_deleting_side_session_reuses_telegram_topic_title(env):
+    env.bot.handle_update(msg(None, message_thread_id=42,
+                              forum_topic_created={"name": "Planning"}))
+    env.bot.handle_update(topic_msg("/new Muse title"))
+    old_session = env.bot.chat_state(OWNER, 42)["session_id"]
+    env.bot.handle_update(topic_msg("/rename Renamed Muse title"))
+    env.bot.handle_update(topic_msg("/delete"))
+    press(env, "🗑 确认删除", thread_id=42)
+    assert env.bot.chat_state(OWNER, 42)["session_id"] is None
+    assert env.bot.chat_state(OWNER, 42)["title"] == "Planning"
+    assert env.bot.chat_state(OWNER)["title"] == "主对话（General）"
+    env.bot.handle_update(topic_msg("fresh message"))
+    new_session = env.bot.chat_state(OWNER, 42)["session_id"]
+    assert new_session != old_session
+    assert env.s.sessions[-1]["title"] == "Planning"
+
+
+def test_deleting_untitled_side_session_uses_next_message_summary(env):
+    env.bot.handle_update(topic_msg("/new First title"))
+    env.bot.handle_update(topic_msg("/rename Renamed title"))
+    env.bot.handle_update(topic_msg("/delete"))
+    press(env, "🗑 确认删除", thread_id=42)
+    assert env.bot.chat_state(OWNER, 42)["title"] == "话题 42"
+    env.bot.handle_update(topic_msg("new summary"))
+    assert env.s.sessions[-1]["title"] == "new summary"
 
 
 class _Response:
@@ -297,3 +402,38 @@ def test_startup_topic_settings_success_and_400_degrade(env):
     degraded.send(OWNER, "Main still works")
     assert bad.sent()[-1]["text"] == "Main still works"
     assert "message_thread_id" not in bad.sent()[-1]
+
+
+def test_topic_settings_retries_reduced_payloads_after_400(env):
+    class LayeredSettingsAPI(FakeTelegram):
+        def __init__(self):
+            super().__init__()
+            self.me = {"has_topics_enabled": False, "has_topic_sidebar": False,
+                       "allows_users_to_create_topics": False}
+            self.settings = []
+
+        def call(self, method, **params):
+            if method == "getMe":
+                return dict(self.me)
+            if method == "setMySettings":
+                self.settings.append(dict(params))
+                if "has_topic_sidebar" in params or "allows_users_to_create_topics" in params:
+                    raise TelegramError(method, 400, "unsupported setting")
+                self.me.update(params)
+                return True
+            return super().call(method, **params)
+
+    api = LayeredSettingsAPI()
+    bot = tgbot.Bot(api, muse=env.bot.muse, home=env.bot.home, sync=True)
+    status = bot.configure_private_topics(api.call("getMe"))
+    assert [settings for settings in api.settings] == [
+        {"has_topics_enabled": True, "allows_users_to_create_topics": True,
+         "has_topic_sidebar": True},
+        {"has_topics_enabled": True, "allows_users_to_create_topics": True},
+        {"has_topics_enabled": True},
+    ]
+    assert status["enabled"] is True
+    assert status["sidebar"] is False
+    assert status["settings_level"] == "topics_only"
+    assert status["group_privacy"] == "unchanged (private-chat-only connector)"
+    assert all("can_read_all_group_messages" not in settings for settings in api.settings)

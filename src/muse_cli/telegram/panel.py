@@ -134,7 +134,8 @@ def card(bot, chat_id, mid, text, rows, back=None, html=True):
 def show(bot, chat_id, mid, page, uid):
     if page == "close":
         with bot.lock:
-            bot.panel_prompts.pop((chat_id, uid), None)
+            route_key = bot.route_key(chat_id, bot.current_thread_id(chat_id))
+            bot.panel_prompts.pop((route_key, uid), None)
         return bot.edit(chat_id, mid, "管理面板已收起。", keyboard([]), html=False)
     if page == "chats":
         return bot.show_chats(chat_id, mid, 0, from_panel=True)

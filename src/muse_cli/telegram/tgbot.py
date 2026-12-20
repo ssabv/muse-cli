@@ -720,6 +720,7 @@ class Bot:
         self.stopping = False
         self.restart_hook = None
         self.state.setdefault("chats", {})
+        self.state.setdefault("dm_chats", {})
         self.state.setdefault("topic_chats", {})
         self.state.setdefault("watermarks", {})
         self.state.setdefault("auto_approve", True)   # the user's rule: never block Muse
@@ -830,6 +831,19 @@ class Bot:
                 return {**topic, "thread_id": thread_id}
         return {"session_id": None, "title": "主对话（General）", "thread_id": None}
 
+    def remember_main_chat(self, chat_id):
+        """Persist an allowlisted private DM as a Main delivery destination."""
+        with self.lock:
+            chats = self.state.setdefault("dm_chats", {}).setdefault(self.profile, {})
+            key = str(chat_id)
+            if key in chats:
+                return
+            chats[key] = {"last_seen": self.clock()}
+            try:
+                self.save_state()
+            except OSError as error:
+                log.warning("cannot persist Main DM route chat=%s: %s", chat_id, error)
+
     def topic_lock(self, chat_id, thread_id, profile=None):
         key = (profile or self.profile, str(chat_id), str(thread_id))
         with self.lock:
@@ -854,7 +868,9 @@ class Bot:
                     self._unpersisted_topics.discard(marker)
                 return {**topic, "thread_id": thread_id}
             summary = " ".join(str(first_text or "").split())[:80].strip()
-            title = str(topic.get("title") or "").strip()
+            topic_title = str(topic.get("telegram_title") or "").strip()
+            title = (summary or topic_title or f"话题 {thread_id}") if force_new else (
+                topic_title or str(topic.get("title") or "").strip())
             if not title or title == f"话题 {thread_id}":
                 title = summary or f"话题 {thread_id}"
             try:
@@ -882,7 +898,9 @@ class Bot:
         if thread_id is not None:
             with self.lock:
                 topic = self._topic_state(chat_id, thread_id, create=True)
-                topic.update(session_id=session_id, title=title or f"话题 {thread_id}",
+                mapped_title = (topic.get("telegram_title") or f"话题 {thread_id}") \
+                    if session_id is None else (title or f"话题 {thread_id}")
+                topic.update(session_id=session_id, title=mapped_title,
                              updated_at=self.clock())
                 self.save_state()
             self.ensure_monitors()
@@ -893,6 +911,21 @@ class Bot:
                 "title": title or ("分支聊天" if session_id else "主聊天")}
             self.save_state()
         self.ensure_monitors()
+
+    def unbind_topic_session(self, chat_id, thread_id, expected_session_id=None):
+        with self.lock:
+            topic = self._topic_state(chat_id, thread_id)
+            if topic is None:
+                return False
+            current_session = topic.get("session_id")
+            if expected_session_id is not None and current_session != expected_session_id:
+                return False
+            topic.update(session_id=None,
+                         title=topic.get("telegram_title") or f"话题 {thread_id}",
+                         updated_at=self.clock())
+            self.save_state()
+        self.ensure_monitors()
+        return True
 
     def record_topic_service(self, chat_id, msg):
         thread_id = _topic_thread_id(msg)
@@ -907,8 +940,9 @@ class Bot:
         with self.lock:
             topic = self._topic_state(chat_id, thread_id, create=True)
             title = detail.get("name")
-            if title:
-                topic["title"] = str(title)[:120]
+            if isinstance(title, str):
+                topic["telegram_title"] = title[:120]
+                topic["title"] = title[:120] or f"话题 {thread_id}"
             if service == "forum_topic_closed":
                 topic["status"] = "closed"
             elif service in ("forum_topic_created", "forum_topic_reopened"):
@@ -1653,6 +1687,7 @@ class Bot:
         if uid is None or int(uid) not in self.allowed:
             log.info("ignored update %s from user %s (not allowed)", u.get("update_id"), uid)
             return
+        self.remember_main_chat(chat.get("id"))
         if msg and self.record_topic_service(chat.get("id"), msg):
             return
         if cq:
@@ -2704,6 +2739,11 @@ class Bot:
 
     def on_pending(self, pend, chat_id=None, thread_id=None):
         """Monitor saw pending approvals (from any turn, ours or not)."""
+        def notice_key(approval_id):
+            if chat_id is None or (chat_id == self.owner and thread_id is None):
+                return approval_id
+            return approval_id, self.route_key(chat_id, thread_id)
+
         def send_notice(text, markup=None, silent=False):
             if chat_id is None:
                 return self.notify(text, markup, silent=silent)
@@ -2718,19 +2758,21 @@ class Bot:
             # `claimed` would skip it entirely.
             new = [d for d in described if d["approval_id"] not in self.decided_approvals]
             if new:
-                done = self.approve_forever(new)
+                self.approve_forever(new)
                 if any(not t.finished for t in self.all_turns()):
                     return   # the running turn lists them in its reply
+            if not any(not t.finished for t in self.all_turns()):
                 decisions = dict(self.decided_approvals)
                 # Claim notification slots atomically: concurrent
                 # on_pending callers waiting on the same claim must
-                # notify a decided id once between them.
+                # notify a decided id once per delivery route.
                 to_notify = []
                 with self.lock:
-                    for d in new:
+                    for d in described:
                         aid = d["approval_id"]
-                        if aid in done and aid not in self.notified:
-                            self.notified.add(aid)
+                        key = notice_key(aid)
+                        if aid in self.decided_approvals and key not in self.notified:
+                            self.notified.add(key)
                             to_notify.append(d)
                 for d in to_notify:
                     label = "总是允许" if decisions.get(d["approval_id"], FOREVER) == FOREVER else "仅这一次"
@@ -2746,9 +2788,10 @@ class Bot:
         if any(not t.finished for t in self.all_turns()):
             return   # the running turn shows its own buttons when it stops
         for d in described:
-            if d["approval_id"] in self.notified:
+            key = notice_key(d["approval_id"])
+            if key in self.notified:
                 continue
-            self.notified.add(d["approval_id"])
+            self.notified.add(key)
             send_notice(self.approval_text(d), self.approval_markup(d))
 
     def approval_text(self, d):
@@ -2989,13 +3032,9 @@ class Bot:
                 target = parts[1] if len(parts) > 1 else None
                 if not target or not target.isdecimal() or int(target) <= 1:
                     return self.send(chat_id, "用法：/topic clear <话题 ID>")
-                with self.lock:
-                    removed = entries.pop(target, None)
-                    self.save_state()
-                if removed:
-                    self.ensure_monitors()
+                unbound = self.unbind_topic_session(chat_id, int(target))
                 return self.send(chat_id, "已解除话题映射；该话题下次发消息时会创建新的 side session。"
-                                 if removed else "未找到该话题的映射。")
+                                 if unbound else "未找到该话题的映射。")
             if not entries:
                 return self.send(chat_id, "当前是主对话（General），尚无已记录的侧边话题。")
             lines = [f"侧边话题（{len(entries)}）："]
@@ -3004,15 +3043,9 @@ class Bot:
             return self.send(chat_id, chr(10).join(lines))
         parts = arg.strip().lower().split()
         if parts and parts[0] in ("clear", "unbind", "解除", "清理"):
-            with self.lock:
-                topics = (self.state.get("topic_chats", {}).get(self.profile, {})
-                          .get(str(chat_id), {}))
-                removed = topics.pop(str(thread_id), None)
-                self.save_state()
-            if removed:
-                self.ensure_monitors()
+            unbound = self.unbind_topic_session(chat_id, thread_id)
             return self.send(chat_id, "已解除此话题的会话映射；下次发消息时会创建新的 side session。"
-                             if removed else "此话题当前没有会话映射。")
+                             if unbound else "此话题当前没有会话映射。")
         cs = self.chat_state(chat_id)
         self.send(chat_id, f"当前为侧边话题：<b>{esc(cs.get('title') or thread_id)}</b>\n"
                            f"话题 ID：<code>{thread_id}</code> · 状态："
@@ -3139,7 +3172,7 @@ class Bot:
         thread_id = self.current_thread_id(chat_id)
         if self._session_op(chat_id, "archive"):
             if thread_id is not None:
-                self.set_chat(chat_id, None, self.chat_state(chat_id)["title"], thread_id)
+                self.unbind_topic_session(chat_id, thread_id)
                 self.send(chat_id, "🗄 已归档此侧边话题的 Muse 会话；下次发消息时会创建新的 side session。")
             else:
                 self.send(chat_id, "🗄 已归档。")
@@ -3154,7 +3187,10 @@ class Bot:
     def cb_delete(self, chat_id, mid, session_id):
         with self.muse.gw() as g:
             backend.session_op(g, "delete", session_id)
-        if self.chat_state(chat_id)["session_id"] == session_id:
+        thread_id = self.current_thread_id(chat_id)
+        if thread_id is not None:
+            self.unbind_topic_session(chat_id, thread_id, session_id)
+        elif self.chat_state(chat_id)["session_id"] == session_id:
             self.set_chat(chat_id, None, "主聊天")
         self.edit(chat_id, mid, "🗑 已删除分支聊天。", html=False)
 
@@ -3616,15 +3652,16 @@ class Bot:
 
     def session_routes(self, session_id):
         with self.lock:
-            chats = self.state.get("chats", {}).get(self.profile, {})
+            main_chats = self.state.get("dm_chats", {}).get(self.profile, {})
             topics = self.state.get("topic_chats", {}).get(self.profile, {})
-            routes = ([(int(chat), None, "主对话（General）") for chat, item in chats.items()
-                       if session_id is None and item.get("session_id") is None])
-            for chat, entries in topics.items():
-                for thread, item in entries.items():
-                    if item.get("session_id") == session_id:
-                        routes.append((int(chat), int(thread),
-                                       str(item.get("title") or f"话题 {thread}")))
+            routes = ([(int(chat), None, "主对话（General）") for chat in main_chats]
+                      if session_id is None else [])
+            if session_id is not None:
+                for chat, entries in topics.items():
+                    for thread, item in entries.items():
+                        if item.get("session_id") == session_id:
+                            routes.append((int(chat), int(thread),
+                                           str(item.get("title") or f"话题 {thread}")))
         routes = list(dict.fromkeys(routes))
         if session_id is None and not routes and self.owner:
             routes.append((self.owner, None, "主对话（General）"))
@@ -3877,11 +3914,27 @@ class Bot:
 
     def configure_private_topics(self, me=None):
         """Best-effort Bot API 10.5 defaults; topic support never gates startup."""
-        status = {"enabled": False, "sidebar": False, "allows_users_to_create_topics": False}
+        status = {"enabled": False, "sidebar": False,
+                  "allows_users_to_create_topics": False,
+                  "group_privacy": "unchanged (private-chat-only connector)"}
         get_me = getattr(self.api, "get_me", None)
+        setter = getattr(self.api, "set_my_settings", None)
 
         def read_me():
             return get_me() if get_me else self.api.call("getMe")
+
+        def set_settings(settings):
+            if setter:
+                return setter(**settings)
+            return self.api.call("setMySettings", **settings)
+
+        levels = (
+            ("full", {"has_topics_enabled": True, "allows_users_to_create_topics": True,
+                      "has_topic_sidebar": True}),
+            ("topics_without_sidebar", {"has_topics_enabled": True,
+                                         "allows_users_to_create_topics": True}),
+            ("topics_only", {"has_topics_enabled": True}),
+        )
 
         try:
             me = me if isinstance(me, dict) else read_me()
@@ -3891,22 +3944,35 @@ class Bot:
                               me.get("allows_users_to_create_topics") is True))
             if not (status["enabled"] and status["sidebar"]
                     and status["allows_users_to_create_topics"]):
-                setter = getattr(self.api, "set_my_settings", None)
-                if setter:
-                    setter(has_topics_enabled=True, allows_users_to_create_topics=True,
-                           has_topic_sidebar=True)
-                else:
-                    self.api.call("setMySettings", has_topics_enabled=True,
-                                  allows_users_to_create_topics=True, has_topic_sidebar=True)
-                me = read_me()
-                status.update(enabled=me.get("has_topics_enabled") is True,
-                              sidebar=me.get("has_topic_sidebar") is True,
-                              allows_users_to_create_topics=(
-                                  me.get("allows_users_to_create_topics") is True))
+                attempted, fallback_errors = [], []
+                for index, (level, settings) in enumerate(levels):
+                    attempted.append(level)
+                    try:
+                        set_settings(settings)
+                    except TelegramError as error:
+                        if error.code != 400 or index == len(levels) - 1:
+                            raise
+                        fallback_errors.append(str(error)[:200])
+                        log.warning("setMySettings %s rejected with 400; retrying reduced private-topic settings",
+                                    level)
+                        continue
+                    me = read_me()
+                    status.update(enabled=me.get("has_topics_enabled") is True,
+                                  sidebar=me.get("has_topic_sidebar") is True,
+                                  allows_users_to_create_topics=(
+                                      me.get("allows_users_to_create_topics") is True))
+                    status["settings_level"] = level
+                    break
+                status["settings_attempts"] = attempted
+                if fallback_errors:
+                    status["fallback_errors"] = fallback_errors
+            else:
+                status["settings_level"] = "already_enabled"
             status["configured"] = bool(status["enabled"] and status["sidebar"]
                                         and status["allows_users_to_create_topics"])
             if not status["configured"]:
-                status["message"] = "Telegram 未确认私聊话题和侧边栏均已启用；继续以 Main 模式运行。"
+                status["message"] = ("Telegram 私聊话题设置未完全启用或确认；继续以 Main 模式运行。"
+                                     "兼容降级不会修改群组隐私设置。")
                 log.warning("private topic mode not confirmed by Bot API: %s", status)
             else:
                 log.info("private topic mode and sidebar enabled")
@@ -4054,8 +4120,12 @@ class Monitor(threading.Thread):
             try:
                 routes = self.bot.session_routes(self.session_id)
                 if routes:
-                    chat_id, thread_id, _title = routes[0]
-                    self.bot.on_pending(pend, chat_id, thread_id)
+                    for chat_id, thread_id, _title in routes:
+                        try:
+                            self.bot.on_pending(pend, chat_id, thread_id)
+                        except Exception as e:  # noqa: BLE001
+                            log.warning("approval route chat=%s thread=%s: %s",
+                                        chat_id, thread_id, e)
                 elif self.session_id is None:
                     self.bot.on_pending(pend)
             except Exception as e:  # noqa: BLE001
@@ -4067,8 +4137,11 @@ class Monitor(threading.Thread):
         session_routes = getattr(self.bot, "session_routes", None)
         routes = session_routes(self.session_id) if session_routes else []
         if routes:
-            chat_id, thread_id, _title = routes[0]
-            self.bot.watch_event(ev, chat_id, thread_id)
+            for chat_id, thread_id, _title in routes:
+                try:
+                    self.bot.watch_event(ev, chat_id, thread_id)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("watch route chat=%s thread=%s: %s", chat_id, thread_id, e)
         elif self.session_id is None:
             self.bot.watch_event(ev)
         return self.stop_ev.is_set()

@@ -1410,6 +1410,9 @@ class Bot:
                     self.media_send_active.discard(route_key)
                     return
                 job = queue.popleft()
+            if not self._chat_is_allowed(chat_id):
+                log.info("dropping queued media for revoked chat=%s", chat_id)
+                continue
             try:
                 with self.route_context(chat_id, thread_id):
                     job()
@@ -1440,12 +1443,20 @@ class Bot:
         whichever path (live turn, end of turn, background monitor) gets there
         first. FETCHED: a prefetch() future. A failure becomes a short notice."""
         thread_id = self.effective_thread_id(chat_id, thread_id)
+        if not self._chat_is_allowed(chat_id):
+            if claimed:
+                self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
+            return False
         if not claimed and not self.claim_media(chat_id, session_id, seq, r, profile, turn_seq):
             return False
+        claimed = True
         name, label = media_name(r), media_label(r)
         caption = (prefix + label).strip() or None
         what = label or name
         if (r.get("byte_len") or 0) > UPLOAD_LIMIT:
+            if not self._chat_is_allowed(chat_id):
+                self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
+                return False
             try:
                 self.send(chat_id, f"📎 {esc(prefix)}<b>{esc(what)}</b> 的大小为 {r['byte_len'] // (1024 * 1024)} MB，"
                                    f"超过 Telegram 的大小限制，可用 <code>muse-cli download</code> 下载。")
@@ -1461,8 +1472,8 @@ class Bot:
         except Exception as e:  # noqa: BLE001
             log.warning("media download failed seq=%s %s: %s", seq, name, str(e)[:200])
             self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
-            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile,
-                                               turn_seq):
+            if self._chat_is_allowed(chat_id) and self.claim_media_failure_notice(
+                    chat_id, session_id, seq, r, profile, turn_seq):
                 self.send(chat_id, f"📎 {esc(prefix)}无法下载 Muse 提供的 <b>{esc(what)}</b>"
                                    f"（{esc(type(e).__name__)}）。可用 /files 重试。")
             return True
@@ -1473,12 +1484,15 @@ class Bot:
             length_mismatch = True
         if length_mismatch:
             self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
-            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile,
-                                               turn_seq):
+            if self._chat_is_allowed(chat_id) and self.claim_media_failure_notice(
+                    chat_id, session_id, seq, r, profile, turn_seq):
                 self.send(chat_id, f"📎 {esc(prefix)}下载的 <b>{esc(what)}</b> 不完整："
                                    f"收到 {len(data)} 字节，预期 {esc(expected)} 字节。请重试或用 /files 下载。")
             return True
         t2 = time.monotonic()
+        if not self._chat_is_allowed(chat_id):
+            self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
+            return False
         try:
             self.send_doc(chat_id, name, data, caption=caption, mime=r.get("mime"),
                           thread_id=thread_id)
@@ -1490,8 +1504,8 @@ class Bot:
         except Exception as e:  # noqa: BLE001
             log.warning("media send failed seq=%s %s: %s", seq, name, str(e)[:200])
             self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
-            if self.claim_media_failure_notice(chat_id, session_id, seq, r, profile,
-                                               turn_seq):
+            if self._chat_is_allowed(chat_id) and self.claim_media_failure_notice(
+                    chat_id, session_id, seq, r, profile, turn_seq):
                 self.send(chat_id, f"📎 {esc(prefix)}无法将 <b>{esc(what)}</b> 发送到 Telegram"
                                    f"（{esc(str(e)[:150])}）。")
         return True
@@ -1524,6 +1538,8 @@ class Bot:
         The status is dropped, the file goes out, and the status is recreated
         underneath it."""
         chat_id = turn.chat_id
+        if not self._chat_is_allowed(chat_id):
+            return
         if fut is not None and not self.sync:
             try:
                 fut.result(timeout=MEDIA_FETCH_WAIT)  # bytes first, then the chat
@@ -1531,7 +1547,7 @@ class Bot:
                 pass
         delivery_lock = self._delivery_lock(chat_id)
         with delivery_lock:
-            if self.status_owner(turn):
+            if self._chat_is_allowed(chat_id) and self.status_owner(turn):
                 self.status_drop(chat_id, "⬆️")
         try:
             self.send_media(chat_id, turn.session_id, seq, r, fetched=fut, claimed=True,
@@ -1542,7 +1558,8 @@ class Bot:
         finally:
             with delivery_lock:
                 newest = self.newest_turn(chat_id)
-                if not turn.finished and newest in (None, turn):
+                if (self._chat_is_allowed(chat_id) and not turn.finished
+                        and newest in (None, turn)):
                     self.status_create(turn)
 
     def send_doc_or_text(self, chat_id, name, text, caption=None, markup=None, html="md",
@@ -3696,6 +3713,9 @@ class Bot:
             return None
         return chat_id if chat_id in allowed else None
 
+    def _chat_is_allowed(self, chat_id):
+        return self._allowed_route_chat(chat_id, self.allowed) is not None
+
     def ensure_monitors(self, restart=False):
         if self.sync or self.stopping:
             return
@@ -3910,6 +3930,9 @@ class Bot:
         for chat_id, thread_id, line in entries:
             grouped[(chat_id, thread_id)].append(line)
         for (chat_id, thread_id), lines in grouped.items():
+            if chat_id is not None and not self._chat_is_allowed(chat_id):
+                log.info("dropping cached watch update for revoked chat=%s", chat_id)
+                continue
             if len(lines) > 20:
                 lines = lines[:20] + [f"（另有 {len(lines) - 20} 条进度）"]
             text = "\n".join(lines)

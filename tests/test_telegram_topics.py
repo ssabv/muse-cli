@@ -7,8 +7,8 @@ import pytest
 
 from muse_cli.telegram import tgbot
 from muse_cli.telegram.tgapi import TelegramAPI, TelegramError
-from test_telegram import (APPROVAL, OWNER, TOKEN, FakeTelegram, env, home, msg, press,
-                           snapshot, topic_msg)
+from test_telegram import (APPROVAL, OWNER, TOKEN, FakeTelegram, _wait_until, env, home, msg,
+                           press, snapshot, topic_msg)
 
 
 @pytest.mark.parametrize(("fields", "expected"), [
@@ -209,6 +209,43 @@ def test_removed_allowlist_dm_routes_are_filtered_after_bot_reload(env):
         json.dumps({"event": "delta.tool_start",
                     "payload": {"tool_name": "removed-user-tool"}}))
     assert not any(item.get("chat_id") == user_id for item in api.sent())
+
+
+def test_flush_watch_drops_cached_updates_after_allowlist_revocation(env):
+    user_id = 2002
+    env.bot.conf["allowed_user_ids"].append(user_id)
+    env.bot.state["watch"] = True
+    env.bot.watch_event({"event": "delta.tool_start", "payload": {"tool_name": "queued-tool"}},
+                        user_id, None)
+    assert env.bot.watch_buf
+    env.bot.conf["allowed_user_ids"].remove(user_id)
+    env.bot.flush_watch(force=True)
+    assert not env.tg.calls
+
+
+def test_media_queue_drops_job_after_allowlist_revocation(env):
+    user_id = 2002
+    bot = tgbot.Bot(env.tg, muse=tgbot.Muse(connector=env.s.connect), home=env.bot.home,
+                    sync=False)
+    bot.conf["allowed_user_ids"].append(user_id)
+    entered, release = threading.Event(), threading.Event()
+
+    def block_first_job():
+        entered.set()
+        release.wait(2)
+
+    bot._queue_media_job(user_id, block_first_job)
+    try:
+        assert entered.wait(2)
+        resource = {"path": "sandbox://revoked/file.png", "byte_len": 16, "mime": "image/png"}
+        bot._queue_send_media(user_id, None, 1, resource)
+        bot.conf["allowed_user_ids"].remove(user_id)
+        release.set()
+        assert _wait_until(lambda: not bot.media_send_active, timeout=2)
+        assert not env.tg.calls
+    finally:
+        release.set()
+        bot.media_send_pool.shutdown(wait=True)
 
 
 def test_main_monitor_broadcasts_pending_and_watch_to_each_active_dm(env, monkeypatch):

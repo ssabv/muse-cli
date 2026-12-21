@@ -79,9 +79,15 @@ COMMANDS = [("menu", "打开 Muse 管理面板")]
 _CURRENT_ROUTE = object()
 
 
+_topics_override = None
+
+
 def private_topics_enabled() -> bool:
     """Opt-in only: some clients create a new topic per message, which
-    would split the main conversation into one session per sentence."""
+    would split the main conversation into one session per sentence.
+    Toggle with /topics on|off (persisted), or MUSE_TG_TOPICS=1."""
+    if _topics_override is not None:
+        return _topics_override
     return os.environ.get("MUSE_TG_TOPICS") == "1"
 
 
@@ -1904,7 +1910,7 @@ class Bot:
         fn = getattr(self, "cmd_" + name, None) if re.fullmatch(r"[a-z_]+", name) else None
         if fn is None:
             return self.send(chat_id, f"未知命令 /{esc(name)}。请从左下角菜单打开管理面板。")
-        if name in ("raw", "update", "login", "cancel", "profile", "autoapprove", "approvals") \
+        if name in ("raw", "update", "login", "cancel", "profile", "autoapprove", "approvals", "topics") \
                 and uid != self.owner:
             return self.send(chat_id, "只有机器人所有者可以使用这个命令。")
         try:
@@ -3421,6 +3427,22 @@ class Bot:
         row = self.approval_row(approval, from_panel=True)
         panel.card(self, chat_id, mid, self.approval_text(approval), [row], "home")
 
+    def cmd_topics(self, chat_id, arg, reply=None, **_):
+        respond = reply or self.send
+        a = arg.strip().lower()
+        if a in ("on", "off"):
+            global _topics_override
+            _topics_override = a == "on"
+            with self.lock:
+                self.state["private_topics"] = _topics_override
+                self.save_state()
+            self.configure_private_topics()
+        elif a not in ("", "status"):
+            return respond(chat_id, "用法：/topics on|off|status")
+        respond(chat_id, "私聊话题已<b>开启</b>，侧边话题是独立会话，主对话在 General。"
+                if private_topics_enabled() else
+                "私聊话题已<b>关闭</b>，所有消息都进主对话。发 /topics on 可开启。")
+
     def cmd_autoapprove(self, chat_id, arg, reply=None, **_):
         respond = reply or self.send
         a = arg.strip().lower()
@@ -4272,6 +4294,9 @@ class Bot:
     def run(self):
         get_me = getattr(self.api, "get_me", None)
         me = get_me() if get_me else self.api.call("getMe")
+        global _topics_override
+        if isinstance(self.state.get("private_topics"), bool):
+            _topics_override = self.state["private_topics"]
         self.configure_private_topics(me)
         log.info("bot @%s up (muse-cli %s, profile %s, owner %s, %d allowed)",
                  me.get("username"), __version__, self.profile, self.owner, len(self.allowed))

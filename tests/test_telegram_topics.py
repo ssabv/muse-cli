@@ -302,6 +302,46 @@ def test_status_stop_button_cancels_only_its_route_and_clears_its_queue(env, mon
     env.bot.unregister_turn(side_turn)
 
 
+def test_stop_callback_on_unbound_topic_does_not_create_side_session(env):
+    thread_id = 47
+    callback_data = env.bot.cb("stop", 1.0)
+    env.tg.call("sendMessage", chat_id=OWNER, text="Running",
+                message_thread_id=thread_id,
+                reply_markup=tgbot.keyboard([[tgbot.button("⏹ 停止", callback_data)]]))
+    before = sum(call[0] == "session.start" for call in env.s.calls)
+
+    press(env, "⏹ 停止", thread_id=thread_id)
+
+    assert sum(call[0] == "session.start" for call in env.s.calls) == before
+    assert env.bot.chat_state(OWNER, thread_id)["session_id"] is None
+    assert str(thread_id) not in env.bot.state["topic_chats"].get(env.bot.profile, {}).get(
+        str(OWNER), {})
+
+
+def test_revoked_user_stop_callback_cannot_recreate_unbound_side_session(env):
+    user_id = 2002
+    thread_id = 42
+    env.bot.conf["allowed_user_ids"].append(user_id)
+    env.bot.handle_update(topic_msg("create then unbind", user=user_id, thread_id=thread_id))
+    assert env.bot.chat_state(user_id, thread_id)["session_id"]
+    env.bot.unbind_topic_session(user_id, thread_id)
+    env.bot.conf["allowed_user_ids"].remove(user_id)
+    before = sum(call[0] == "session.start" for call in env.s.calls)
+    callback_data = env.bot.cb("stop", 1.0)
+    callback = {"update_id": 900001, "callback_query": {
+        "id": "revoked-stop", "from": {"id": user_id}, "data": callback_data,
+        "message": {"message_id": 1, "is_topic_message": True,
+                    "message_thread_id": thread_id,
+                    "chat": {"id": user_id, "type": "private"}}}}
+
+    env.bot.handle_update(callback)
+    with env.bot.route_context(user_id, thread_id):
+        env.bot._run_callback(user_id, 1, "stop", (1.0,))
+
+    assert sum(call[0] == "session.start" for call in env.s.calls) == before
+    assert env.bot.chat_state(user_id, thread_id)["session_id"] is None
+
+
 def test_typing_action_refreshes_while_turn_is_active_and_stops_afterward(env, monkeypatch):
     monkeypatch.setattr(tgbot, "TYPING_REFRESH", 0.01)
     bot = tgbot.Bot(env.tg, muse=tgbot.Muse(connector=env.s.connect), home=env.bot.home,

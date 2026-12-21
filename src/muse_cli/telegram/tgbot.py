@@ -1823,6 +1823,9 @@ class Bot:
             return self._on_callback(cq, uid, chat_id)
 
     def _on_callback(self, cq, uid, chat_id):
+        if uid not in self.allowed or not self._chat_is_allowed(chat_id):
+            log.info("ignored callback from revoked user=%s chat=%s", uid, chat_id)
+            return
         data = cq.get("data") or ""
         message = cq.get("message") or {}
         mid = message.get("message_id")
@@ -1849,10 +1852,10 @@ class Bot:
         self.background(self._run_callback, chat_id, mid, action, args)
 
     def _run_callback(self, chat_id, mid, action, args):
+        if not self._chat_is_allowed(chat_id):
+            log.info("ignored callback action=%s for revoked chat=%s", action, chat_id)
+            return
         try:
-            thread_id = self.current_thread_id(chat_id)
-            if thread_id is not None:
-                self.ensure_topic_session(chat_id, thread_id)
             getattr(self, "cb_" + action)(chat_id, mid, *args)
         except RuntimeError as error:
             self.send(chat_id, str(error), html=False)

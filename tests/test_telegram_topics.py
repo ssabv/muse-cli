@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -246,6 +247,75 @@ def test_media_queue_drops_job_after_allowlist_revocation(env):
     finally:
         release.set()
         bot.media_send_pool.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("thread_id", [None, 42])
+def test_status_stop_button_cancels_only_its_route_and_clears_its_queue(env, monkeypatch,
+                                                                        thread_id):
+    side_session = None
+    if thread_id is not None:
+        env.bot.ensure_topic_session(OWNER, thread_id, "side title")
+        side_session = env.bot.chat_state(OWNER, thread_id)["session_id"]
+    main_turn = tgbot.Turn(env.bot, OWNER, None, "主对话（General）", None)
+    side_turn = tgbot.Turn(env.bot, OWNER, side_session, "side title", 42)
+    env.bot.register_turn(main_turn)
+    env.bot.register_turn(side_turn)
+    route_turn = main_turn if thread_id is None else side_turn
+    other_turn = side_turn if thread_id is None else main_turn
+    route_key = env.bot.route_key(OWNER, thread_id)
+    other_key = env.bot.route_key(OWNER, other_turn.thread_id)
+    env.bot.queues[route_key].append(("text", "cancel this queued item", 0))
+    env.bot.queues[other_key].append(("text", "keep this other route", 0))
+    cancelled = []
+    monkeypatch.setattr(tgbot.backend, "cancel_turn",
+                        lambda _gateway, session_id: cancelled.append(session_id)
+                        or {"cancelled": True})
+
+    env.bot.start_turn_typing(route_turn)
+    action = env.tg.sent("sendChatAction")[-1]
+    assert action["chat_id"] == OWNER
+    if thread_id is None:
+        assert "message_thread_id" not in action
+    else:
+        assert action["message_thread_id"] == thread_id
+    env.bot.status_create(route_turn)
+    status = env.tg.sent("sendMessage")[-1]
+    assert "⏹ 停止" in env.tg.buttons(status.get("reply_markup"))
+    if thread_id is None:
+        assert "message_thread_id" not in status
+    else:
+        assert status["message_thread_id"] == thread_id
+    route_turn.status = "Muse 已开始生成"
+    route_turn.dirty = True
+    route_turn.maybe_edit(force=True)
+    edited = env.tg.sent("editMessageText")[-1]
+    assert "⏹ 停止" in env.tg.buttons(edited.get("reply_markup"))
+
+    press(env, "⏹ 停止", thread_id=thread_id)
+    assert cancelled == [route_turn.session_id]
+    assert route_turn.cancel_requested
+    assert not env.bot.queues[route_key]
+    assert env.bot.queues[other_key]
+    assert not other_turn.cancel_requested
+    env.bot.stop_turn_typing(route_turn)
+    env.bot.unregister_turn(main_turn)
+    env.bot.unregister_turn(side_turn)
+
+
+def test_typing_action_refreshes_while_turn_is_active_and_stops_afterward(env, monkeypatch):
+    monkeypatch.setattr(tgbot, "TYPING_REFRESH", 0.01)
+    bot = tgbot.Bot(env.tg, muse=tgbot.Muse(connector=env.s.connect), home=env.bot.home,
+                    sync=False)
+    turn = tgbot.Turn(bot, OWNER, None, "main", None)
+    before = len(env.tg.sent("sendChatAction"))
+    bot.start_turn_typing(turn)
+    assert _wait_until(lambda: len(env.tg.sent("sendChatAction")) >= before + 2, timeout=1)
+    bot.stop_turn_typing(turn)
+    after = len(env.tg.sent("sendChatAction"))
+    time.sleep(0.03)
+    assert len(env.tg.sent("sendChatAction")) == after
+    bot.media_send_pool.shutdown(wait=True)
+    bot.pool.shutdown(wait=True)
 
 
 def test_main_monitor_broadcasts_pending_and_watch_to_each_active_dm(env, monkeypatch):

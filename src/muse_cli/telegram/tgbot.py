@@ -56,6 +56,7 @@ SENT_LEDGER_RETENTION = 7 * 24 * 60 * 60
 TURN_TIMEOUT = 6 * 3600      # how long one turn is followed before handing off
 POLL_FALLBACK = 3.0          # history poll when no live deltas arrive (side chats)
 WATCH_FLUSH = 3.0            # /watch batches events at most this often
+TYPING_REFRESH = 4.5         # Telegram typing actions expire after about five seconds
 CHATS_PAGE = 8
 MAX_FILES_PER_TURN = 6
 MAIN = "main"                # state key for the main chat (session_id None)
@@ -381,6 +382,9 @@ class Turn:
         self.dirty = False
         self.cancel_requested = False
         self.stop_waiting = False
+        self.stop_callback_data = None
+        self.typing_stop = threading.Event()
+        self.typing_thread = None
         self.finished = False
         self.delivering = False  # finish_turn is sending the reply: monitor must not forward it too
         self.recheck_requested = False
@@ -578,6 +582,7 @@ class Turn:
                 return
             try:
                 self.bot.edit_plain(self.chat_id, cur["id"], text,
+                                    markup=self.bot.turn_stop_markup(self),
                                     replaceable_key=f"status:{self.chat_id}")
             except Exception as error:  # noqa: BLE001 - retry on the next tick
                 log.warning("status preview edit failed chat=%s: %s", self.chat_id, error)
@@ -1253,8 +1258,9 @@ class Bot:
             if not e.not_modified:
                 raise
 
-    def edit_plain(self, chat_id, msg_id, text, replaceable_key=None):
-        self.edit(chat_id, msg_id, text, html=False, replaceable_key=replaceable_key)
+    def edit_plain(self, chat_id, msg_id, text, markup=None, replaceable_key=None):
+        self.edit(chat_id, msg_id, text, markup=markup, html=False,
+                  replaceable_key=replaceable_key)
 
     def send_doc(self, chat_id, name, data, caption=None, markup=None, mime=None,
                  thread_id=_CURRENT_ROUTE):
@@ -1994,6 +2000,7 @@ class Bot:
         turn.timing = Timing(t_recv)
         turn.timing.mark("dequeued")
         self.register_turn(turn)
+        self.start_turn_typing(turn)
         log.info("turn start chat=%s session=%s text=%r", chat_id, turn.session_id or MAIN,
                  short(text))
 
@@ -2049,6 +2056,7 @@ class Bot:
                 bubble_t.join(timeout=30)
             self._turn_error(turn, f"⚠️ {type(e).__name__}: {str(e)[:400]}")
         finally:
+            self.stop_turn_typing(turn)
             turn.finished = True
             self.unregister_turn(turn)
             turn.timing.mark("done")
@@ -2068,6 +2076,7 @@ class Bot:
         turn.user_seq = after_seq
         self.remember_user_seq(turn.session_id, after_seq)
         self.register_turn(turn)
+        self.start_turn_typing(turn)
         log.info("turn resume chat=%s session=%s after_seq=%s", chat_id, session_id or MAIN, after_seq)
         try:
             self.status_create(turn, "⏳ Muse 正在继续处理…")
@@ -2078,6 +2087,7 @@ class Bot:
             log.exception("resume error")
             self._turn_error(turn, f"⚠️ {type(e).__name__}: {str(e)[:400]}")
         finally:
+            self.stop_turn_typing(turn)
             turn.finished = True
             self.unregister_turn(turn)
 
@@ -2353,6 +2363,7 @@ class Bot:
         text = text or turn.render_status()
         try:
             mid = self.api.call("sendMessage", chat_id=turn.chat_id, text=text,
+                                reply_markup=self.turn_stop_markup(turn),
                                 **_thread_params(turn.thread_id))["message_id"]
         except Exception as e:  # noqa: BLE001 - a missing status must not break the turn
             log.warning("status bubble failed chat=%s: %s", turn.chat_id, e)
@@ -2366,6 +2377,45 @@ class Bot:
         turn.status_shown = text
         turn.timing.mark("bubble_sent")
         return mid
+
+    def turn_stop_markup(self, turn):
+        if turn.stop_callback_data is None:
+            turn.stop_callback_data = self.cb("stop", turn.started)
+        return keyboard([[button("⏹ 停止", turn.stop_callback_data)]])
+
+    def _send_typing(self, turn):
+        if not self._chat_is_allowed(turn.chat_id):
+            return
+        try:
+            send_action = getattr(self.api, "send_chat_action", None)
+            if send_action:
+                send_action(turn.chat_id, "typing", message_thread_id=turn.thread_id)
+            else:
+                self.api.call("sendChatAction", chat_id=turn.chat_id, action="typing",
+                              **_thread_params(turn.thread_id))
+        except Exception as error:  # noqa: BLE001 - typing is optional decoration
+            log.debug("typing action failed chat=%s: %s", turn.chat_id, error)
+
+    def start_turn_typing(self, turn):
+        self._send_typing(turn)
+        if self.sync:
+            return
+
+        def refresh():
+            while not turn.finished and not turn.typing_stop.wait(TYPING_REFRESH):
+                if turn.finished:
+                    return
+                self._send_typing(turn)
+
+        turn.typing_thread = threading.Thread(target=refresh, daemon=True,
+                                              name=f"tg-typing-{turn.chat_id}-{turn.thread_id}")
+        turn.typing_thread.start()
+
+    @staticmethod
+    def stop_turn_typing(turn):
+        turn.typing_stop.set()
+        if turn.typing_thread and turn.typing_thread is not threading.current_thread():
+            turn.typing_thread.join(timeout=0.2)
 
     @staticmethod
     def status_key(chat_id, thread_id=None):
@@ -2951,6 +3001,16 @@ class Bot:
             panel.run(self, chat_id, mid, uid, "stop", "", "home")
         else:
             panel.show(self, chat_id, mid, "home", uid)
+
+    def cb_stop(self, chat_id, mid, started):
+        if not self._chat_is_allowed(chat_id):
+            return
+        turn = self.active_turn(chat_id)
+        if turn is None or turn.started != started:
+            return self.send(chat_id, "当前任务已结束或已被新任务替代。", silent=True)
+        if turn.cancel_requested:
+            return
+        return self.cmd_stop(chat_id, "")
 
     def cmd_stop(self, chat_id, arg, reply=None, **_):
         respond = reply or self.send

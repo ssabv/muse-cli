@@ -344,7 +344,7 @@ def test_management_panel_is_opt_in(env):
     env.s.add(None, "message.assistant", "后台消息")
     env.bot.check_background(None)
     assert env.s.sent_texts == [(None, "打开面板"), (None, "解释一下 /menu")]
-    assert not env.tg.buttons()
+    assert set(env.tg.buttons()) == {"⏹ 停止"}
     env.bot.handle_update(msg("/menu"))
     home = env.tg.sent()[-1]
     assert "Muse 管理面板" in home["text"] and "当前聊天：主对话（General）" in home["text"]
@@ -352,7 +352,8 @@ def test_management_panel_is_opt_in(env):
     before = len(env.tg.calls)
     env.bot.handle_update(msg("继续聊天"))
     assert env.s.sent_texts[-1] == (None, "继续聊天")
-    assert not any(p.get("reply_markup") for _, p in env.tg.calls[before:])
+    markups = [p["reply_markup"] for _, p in env.tg.calls[before:] if p.get("reply_markup")]
+    assert markups and all(set(env.tg.buttons(markup)) == {"⏹ 停止"} for markup in markups)
 
 
 def test_panel_settings_navigation_and_close_edit_one_card(env):

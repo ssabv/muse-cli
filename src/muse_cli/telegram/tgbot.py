@@ -80,12 +80,10 @@ _CURRENT_ROUTE = object()
 
 
 def private_topics_enabled(state=None) -> bool:
-    """Opt-in only: some clients create a new topic per message, which
-    would split the main conversation into one session per sentence.
-    Toggle with /topics on|off (persisted), or MUSE_TG_TOPICS=1."""
-    if isinstance(state, dict) and isinstance(state.get("private_topics"), bool):
-        return state["private_topics"]
-    return os.environ.get("MUSE_TG_TOPICS") == "1"
+    """Private topics removed: Telegram creates a new topic per message
+    from All Messages, splitting the main conversation. Always off;
+    startup actively disables topic mode on the bot."""
+    return False
 
 
 def resolve_private_topic_thread_id(message: dict, state=None) -> int | None:

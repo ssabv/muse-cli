@@ -194,8 +194,7 @@ def show(bot, chat_id, mid, page, uid):
         rows = [[switch("👀 进度转发", "watch", bot.state.get("watch"))]]
         if uid == bot.owner:
             rows[0].append(switch("🔐 自动审批", "autoapprove", bot.auto_approve))
-            rows.append([switch("仅这一次备用审批", "autoapprove", bot.auto_allow_once, "once "),
-                         switch("🧵 私聊话题", "topics", bot.private_topics_enabled())])
+            rows.append([switch("仅这一次备用审批", "autoapprove", bot.auto_allow_once, "once ")])
         if uid == bot.owner and chat_id == uid:
             rows.append([action(bot, "👤 切换配置", "profile", back=page),
                          action(bot, "🔑 更新登录", "login", back=page)])

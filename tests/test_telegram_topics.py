@@ -176,6 +176,45 @@ def test_new_topic_service_metadata_is_not_persisted_for_local_commands(env):
     assert env.bot.chat_state(OWNER, 75)["session_id"] is None
 
 
+def test_chat_state_discards_expired_pending_topic_metadata(env):
+    thread_id = 77
+    marker = env.bot._topic_marker(OWNER, thread_id)
+    env.bot.pending_topics[marker] = {
+        "session_id": None,
+        "title": "Expired title",
+        "telegram_title": "Expired title",
+        "status": "closed",
+        "created_at": env.bot.clock() - tgbot.PENDING_TOPIC_TTL - 10,
+        "updated_at": env.bot.clock() - tgbot.PENDING_TOPIC_TTL - 10,
+    }
+
+    state = env.bot.chat_state(OWNER, thread_id)
+
+    assert state["title"] == f"话题 {thread_id}"
+    assert "telegram_title" not in state and "status" not in state
+    assert marker not in env.bot.pending_topics
+
+
+def test_ensure_topic_session_does_not_reuse_expired_pending_title_or_status(env):
+    thread_id = 78
+    marker = env.bot._topic_marker(OWNER, thread_id)
+    env.bot.pending_topics[marker] = {
+        "session_id": None,
+        "title": "Expired title",
+        "telegram_title": "Expired title",
+        "status": "closed",
+        "created_at": env.bot.clock() - tgbot.PENDING_TOPIC_TTL - 10,
+        "updated_at": env.bot.clock() - tgbot.PENDING_TOPIC_TTL - 10,
+    }
+
+    state = env.bot.ensure_topic_session(OWNER, thread_id, "Fresh first message")
+
+    assert state["title"] == "Fresh first message"
+    assert state["title"] != "Expired title"
+    assert state["status"] == "open"
+    assert marker not in env.bot.pending_topics
+
+
 def test_bot_reload_prunes_legacy_command_only_topic_entries(env):
     entries = env.bot.state.setdefault("topic_chats", {}).setdefault(env.bot.profile, {})
     entries[str(OWNER)] = {

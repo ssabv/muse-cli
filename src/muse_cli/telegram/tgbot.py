@@ -861,9 +861,9 @@ class Bot:
         thread_id = self.effective_thread_id(chat_id, thread_id)
         if thread_id is not None:
             with self.lock:
+                pending = self._pending_topic(self._topic_marker(chat_id, thread_id))
                 topic = self._topic_state(chat_id, thread_id)
                 if topic is None:
-                    pending = self.pending_topics.get(self._topic_marker(chat_id, thread_id))
                     if pending is not None:
                         return {**pending, "thread_id": thread_id}
                     return {"session_id": None, "title": f"话题 {thread_id}",
@@ -892,6 +892,16 @@ class Bot:
     def _topic_marker(self, chat_id, thread_id):
         return (self.profile, str(chat_id), str(thread_id))
 
+    def _pending_topic(self, marker):
+        pending = self.pending_topics.get(marker)
+        if pending is None:
+            return None
+        updated_at = pending.get("updated_at", pending.get("created_at"))
+        if not isinstance(updated_at, (int, float)) or self.clock() - updated_at > PENDING_TOPIC_TTL:
+            self.pending_topics.pop(marker, None)
+            return None
+        return pending
+
     def ensure_topic_session(self, chat_id, thread_id, first_text=None, force_new=False):
         if thread_id is None:
             return self.chat_state(chat_id, None)
@@ -900,7 +910,7 @@ class Bot:
             marker = self._topic_marker(chat_id, thread_id)
             topic = self._topic_state(chat_id, thread_id)
             created_topic = topic is None
-            pending = self.pending_topics.get(marker)
+            pending = self._pending_topic(marker)
             if created_topic:
                 if pending is not None:
                     topic = dict(pending)
@@ -1015,10 +1025,10 @@ class Bot:
             return False
         detail = msg[service]
         with self.lock:
+            marker = self._topic_marker(chat_id, thread_id)
+            pending = self._pending_topic(marker)
             topic = self._topic_state(chat_id, thread_id)
             if topic is None:
-                marker = self._topic_marker(chat_id, thread_id)
-                pending = self.pending_topics.get(marker)
                 if pending is None:
                     now = self.clock()
                     pending = {"session_id": None, "title": f"话题 {thread_id}",

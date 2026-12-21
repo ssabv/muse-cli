@@ -69,6 +69,8 @@ MONITOR_RECHECK = 30          # idle history recheck: catches status flips after
 BACKGROUND_SWEEP = 45         # independent timer: catches replies between turns
 BACKGROUND_SWEEP_LIMIT = 120  # history depth for the independent sweep
 STATUS_GRACE = 30             # text unchanged this long without completed status still delivers
+PENDING_TOPIC_TTL = 3600      # keep unbound Telegram topic metadata only briefly in memory
+PENDING_TOPIC_LIMIT = 256
 MEDIA_FETCH_WAIT = 120        # bound on waiting for one prefetched media download
 CLAIM_CHAIN_MAX = 3           # claim takeovers followed before taking over anyway
 QUEUE_RECHECK = 8            # a new message waits this long for a re-checked turn to end
@@ -684,6 +686,7 @@ class Bot:
         self.lock = threading.RLock()
         self._route_local = threading.local()
         self.topic_locks = {}
+        self.pending_topics = {}
         self._unpersisted_topics = set()
         self._auth_notice_timer = None
         self._auth_notice_generation = 0
@@ -749,6 +752,7 @@ class Bot:
             except ValueError:
                 pass
         self.state["profile"] = backend.active_profile()
+        self.prune_command_topics()
         self.migrate_legacy_ledger()
         self.prune_ledger()
 
@@ -786,6 +790,26 @@ class Bot:
     def save_state(self):
         with self.lock:
             write_private_json(state_path(self.home), self.state)
+
+    def prune_command_topics(self):
+        topics = self.state.get("topic_chats", {}).get(self.profile, {})
+        commands = {name[4:] for name in dir(self) if name.startswith("cmd_")}
+        changed = False
+        for chat_id, entries in list(topics.items()):
+            for thread_id, topic in list(entries.items()):
+                if topic.get("session_id"):
+                    continue
+                title = str(topic.get("telegram_title") or topic.get("title") or "").strip()
+                command = title.split(None, 1)[0].split("@", 1)[0].removeprefix("/").lower()
+                if title.startswith("/") and command in commands:
+                    del entries[thread_id]
+                    changed = True
+            if not entries:
+                del topics[chat_id]
+        if changed:
+            if not topics:
+                self.state.get("topic_chats", {}).pop(self.profile, None)
+            self.save_state()
 
     @staticmethod
     def route_key(chat_id, thread_id=None):
@@ -839,6 +863,9 @@ class Bot:
             with self.lock:
                 topic = self._topic_state(chat_id, thread_id)
                 if topic is None:
+                    pending = self.pending_topics.get(self._topic_marker(chat_id, thread_id))
+                    if pending is not None:
+                        return {**pending, "thread_id": thread_id}
                     return {"session_id": None, "title": f"话题 {thread_id}",
                             "thread_id": thread_id}
                 return {**topic, "thread_id": thread_id}
@@ -871,7 +898,19 @@ class Bot:
         lock = self.topic_lock(chat_id, thread_id)
         with lock:
             marker = self._topic_marker(chat_id, thread_id)
-            topic = self._topic_state(chat_id, thread_id, create=True)
+            topic = self._topic_state(chat_id, thread_id)
+            created_topic = topic is None
+            pending = self.pending_topics.get(marker)
+            if created_topic:
+                if pending is not None:
+                    topic = dict(pending)
+                else:
+                    now = self.clock()
+                    topic = {"session_id": None, "title": f"话题 {thread_id}",
+                             "created_at": now, "updated_at": now, "status": "open"}
+            elif pending is not None and not topic.get("session_id"):
+                topic.update({key: value for key, value in pending.items()
+                              if key != "thread_id"})
             if topic.get("session_id") and not force_new:
                 if marker in self._unpersisted_topics:
                     try:
@@ -879,6 +918,7 @@ class Bot:
                     except Exception as error:
                         raise RuntimeError(f"侧边话题映射写入失败，请稍后重试：{error}") from error
                     self._unpersisted_topics.discard(marker)
+                    self.pending_topics.pop(marker, None)
                 return {**topic, "thread_id": thread_id}
             summary = " ".join(str(first_text or "").split())[:80].strip()
             topic_title = str(topic.get("telegram_title") or "").strip()
@@ -895,13 +935,36 @@ class Bot:
                 if not session_id:
                     raise RuntimeError("Muse 未返回 side session ID")
                 topic.update(session_id=session_id, title=title, updated_at=self.clock())
+                if created_topic:
+                    stored = self._topic_state(chat_id, thread_id, create=True)
+                    stored.update(topic)
+                    topic = stored
                 try:
                     self.save_state()
                 except Exception:
                     self._unpersisted_topics.add(marker)
                     raise
                 self._unpersisted_topics.discard(marker)
+                self.pending_topics.pop(marker, None)
             except Exception as error:
+                if not topic.get("session_id"):
+                    if not created_topic:
+                        topic["updated_at"] = self.clock()
+                        self.pending_topics[marker] = dict(topic)
+                    profiles = self.state.get("topic_chats", {})
+                    chats = profiles.get(self.profile, {})
+                    topics = chats.get(str(chat_id), {})
+                    removed = topics.pop(str(thread_id), None) is not None
+                    if not topics:
+                        chats.pop(str(chat_id), None)
+                    if not chats:
+                        profiles.pop(self.profile, None)
+                    if removed:
+                        try:
+                            self.save_state()
+                        except Exception as save_error:
+                            log.warning("cannot remove failed topic mapping chat=%s thread=%s: %s",
+                                        chat_id, thread_id, save_error)
                 log.exception("topic session start failed chat=%s thread=%s", chat_id, thread_id)
                 raise RuntimeError(f"侧边话题会话创建失败，请稍后重试：{error}") from error
         self.ensure_monitors()
@@ -952,7 +1015,32 @@ class Bot:
             return False
         detail = msg[service]
         with self.lock:
-            topic = self._topic_state(chat_id, thread_id, create=True)
+            topic = self._topic_state(chat_id, thread_id)
+            if topic is None:
+                marker = self._topic_marker(chat_id, thread_id)
+                pending = self.pending_topics.get(marker)
+                if pending is None:
+                    now = self.clock()
+                    pending = {"session_id": None, "title": f"话题 {thread_id}",
+                               "created_at": now, "updated_at": now, "status": "open"}
+                title = detail.get("name")
+                if isinstance(title, str):
+                    pending["telegram_title"] = title[:120]
+                    pending["title"] = title[:120] or f"话题 {thread_id}"
+                if service == "forum_topic_closed":
+                    pending["status"] = "closed"
+                elif service in ("forum_topic_created", "forum_topic_reopened"):
+                    pending["status"] = "open"
+                pending["updated_at"] = self.clock()
+                for old_marker, old_topic in list(self.pending_topics.items()):
+                    if pending["updated_at"] - old_topic.get("updated_at", 0) > PENDING_TOPIC_TTL:
+                        self.pending_topics.pop(old_marker, None)
+                if marker not in self.pending_topics and len(self.pending_topics) >= PENDING_TOPIC_LIMIT:
+                    oldest = min(self.pending_topics, key=lambda key:
+                                 self.pending_topics[key].get("updated_at", 0))
+                    self.pending_topics.pop(oldest, None)
+                self.pending_topics[marker] = pending
+                return True
             title = detail.get("name")
             if isinstance(title, str):
                 topic["telegram_title"] = title[:120]
@@ -1759,17 +1847,14 @@ class Bot:
         text = msg.get("text") or ""
         head, _, rest = text.partition(" ")
         name = head[1:].split("@", 1)[0].lower() if head.startswith("/") else None
-        if thread_id is not None and name != "new":
-            try:
-                self.ensure_topic_session(chat_id, thread_id, text or
-                                          (msg.get("caption") or ""))
-            except RuntimeError as error:
-                self.send(chat_id, str(error), html=False)
-                return
         if name is not None and hasattr(self, "cmd_" + name):
             if name in ("login", "cancel"):
                 # Consume these in update order, before the next message can arrive.
                 return self.run_command(chat_id, uid, name, rest.strip(), msg)
+            return self.background(self.run_command, chat_id, uid, name, rest.strip(), msg)
+        if text and msg.get("reply_to_message") and panel.take_reply(self, chat_id, uid, msg):
+            return
+        if name is not None:
             return self.background(self.run_command, chat_id, uid, name, rest.strip(), msg)
         doc_name = (msg.get("document") or {}).get("file_name") or ""
         cookie_document = "cookie" in doc_name.lower() and doc_name.lower().endswith((".txt", ".json"))
@@ -1781,10 +1866,6 @@ class Bot:
                 if pending and pending[0] == self.profile and time.monotonic() < pending[1]:
                     return self.background(self.take_cookies, chat_id, msg, pending[0])
             return self.background(self.send, chat_id, "请先在与机器人的私聊中运行 /login，再发送登录信息。")
-        if text and msg.get("reply_to_message") and panel.take_reply(self, chat_id, uid, msg):
-            return
-        if name is not None:
-            return self.background(self.run_command, chat_id, uid, name, rest.strip(), msg)
         media = self.media_of(msg)
         if msg.get("document") and uid == chat_id == self.owner:
             with self.lock:
@@ -1877,7 +1958,10 @@ class Bot:
         thread_id = self.current_thread_id(chat_id)
         route_key = self.route_key(chat_id, thread_id)
         if thread_id is not None and job[0] == "text":
-            self.ensure_topic_session(chat_id, thread_id, job[1])
+            try:
+                self.ensure_topic_session(chat_id, thread_id, job[1])
+            except RuntimeError as error:
+                return self.send(chat_id, str(error), html=False)
         with self.lock:
             turn = self.active_turn(chat_id)
             profile = self.profile
@@ -3022,6 +3106,8 @@ class Bot:
         turns = [t for t in self.all_turns() if t.route_key == route_key and not t.finished]
         targets = {(t.profile, t.session_id, t.muse) for t in turns}
         if not targets:
+            if cs.get("thread_id") is not None and not cs.get("session_id"):
+                return respond(chat_id, "当前侧边话题尚未绑定 Muse 会话，没有可停止的任务。")
             targets = {(self.profile, cs["session_id"], self.muse)}
         cancelled = False
         for _profile, sid, muse in targets:
@@ -3054,11 +3140,14 @@ class Bot:
         cs = self.chat_state(chat_id)
         with self.muse.gw() as g:
             st = backend.status_data(g)
-        try:
-            with self.muse.gw() as g:
-                server = backend.task_state(g, cs["session_id"]) or "未知"
-        except (GatewayError, TimeoutError, ConnectionError, OSError) as e:
-            server = f"未知（{str(e)[:80]}）"
+        if cs.get("thread_id") is not None and not cs.get("session_id"):
+            server = "此侧边话题尚未绑定 Muse 会话"
+        else:
+            try:
+                with self.muse.gw() as g:
+                    server = backend.task_state(g, cs["session_id"]) or "未知"
+            except (GatewayError, TimeoutError, ConnectionError, OSError) as e:
+                server = f"未知（{str(e)[:80]}）"
         ident = st.get("identity") if isinstance(st.get("identity"), dict) else {}
         name = ident.get("name") or ident.get("display_name") or ident.get("assistant_name")
         turn = self.active_turn(chat_id)
@@ -3205,6 +3294,8 @@ class Bot:
         from ..wait import clean_text
         n = max(1, min(int(arg) if arg.strip().isdigit() else 10, 50))
         cs = self.chat_state(chat_id)
+        if cs.get("thread_id") is not None and not cs.get("session_id"):
+            return respond(chat_id, "此侧边话题尚未绑定 Muse 会话。发送普通消息或使用 /new 创建会话。")
         msgs = []
         for e in self.muse.history(cs["session_id"], n * 3):
             name, t = e.get("event_name"), ev_text(e)
@@ -3370,6 +3461,8 @@ class Bot:
     def cmd_files(self, chat_id, arg, reply=None, **_):
         respond = reply or self.send
         cs = self.chat_state(chat_id)
+        if cs.get("thread_id") is not None and not cs.get("session_id"):
+            return respond(chat_id, "此侧边话题尚未绑定 Muse 会话，暂无侧边话题文件。")
         rows, seen = [], set()
         for r in reversed(backend.file_rows(self.muse.history(cs["session_id"], 40))):
             if r["path"] not in seen:
@@ -3520,6 +3613,8 @@ class Bot:
 
     def cb_idea_exec(self, chat_id, mid, idea_id, title):
         cs = self.chat_state(chat_id)
+        if cs.get("thread_id") is not None and not cs.get("session_id"):
+            return self.send(chat_id, "此侧边话题尚未绑定 Muse 会话。发送普通消息或使用 /new 创建会话。")
         with self.muse.gw() as g:
             backend.idea_execute(g, idea_id, cs["session_id"])
         self.send(chat_id, f"▶️ Muse 正在处理 <b>{esc(title or idea_id)}</b>。"

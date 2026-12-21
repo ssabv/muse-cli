@@ -116,6 +116,100 @@ def test_topic_session_start_failure_reports_in_original_topic(env, monkeypatch)
     assert "请稍后重试" in env.tg.sent()[-1]["text"]
     assert env.tg.sent()[-1]["message_thread_id"] == 42
     assert env.bot.chat_state(OWNER, 42)["session_id"] is None
+    assert not env.bot.state.get("topic_chats", {}).get(env.bot.profile, {}).get(str(OWNER), {})
+
+
+def test_topic_commands_run_without_starting_a_session_on_auth_failure(env, monkeypatch):
+    def unavailable(_cfg):
+        raise tgbot.AuthError("auth unavailable")
+
+    def unexpected_topic_start(*_args, **_kwargs):
+        pytest.fail("command tried to create a topic session")
+
+    env.bot.muse.reset()
+    env.bot.muse.connector = unavailable
+    monkeypatch.setattr(env.bot, "ensure_topic_session", unexpected_topic_start)
+    monkeypatch.setattr(tgbot.backend, "session_start", unexpected_topic_start)
+
+    cases = [
+        ("/login", "请在 5 分钟内发送"),
+        ("/menu", "Muse 管理面板"),
+        ("/help", "Telegram 上的 Muse"),
+        ("/start", "直接发消息即可与 Muse 聊天"),
+        ("/status", "登录已过期"),
+        ("/stop", "尚未绑定 Muse 会话"),
+        ("/cancel", "已退出登录流程"),
+    ]
+    for command, expected in cases:
+        env.bot.handle_update(topic_msg(command, thread_id=73))
+        assert expected in env.tg.sent()[-1]["text"]
+        assert env.tg.sent()[-1]["message_thread_id"] == 73
+
+    assert not env.bot.state.get("topic_chats", {}).get(env.bot.profile, {}).get(str(OWNER), {})
+
+
+def test_unbound_topic_session_commands_never_fall_back_to_general(env, monkeypatch):
+    def unexpected_task_lookup(*_args, **_kwargs):
+        pytest.fail("unbound topic status queried the General turn")
+
+    monkeypatch.setattr(tgbot.backend, "task_state", unexpected_task_lookup)
+    before = len(env.s.calls)
+    env.bot.handle_update(topic_msg("/history", thread_id=76))
+    assert "尚未绑定 Muse 会话" in env.tg.sent()[-1]["text"]
+    env.bot.handle_update(topic_msg("/files", thread_id=76))
+    assert "尚未绑定 Muse 会话" in env.tg.sent()[-1]["text"]
+    env.bot.handle_update(topic_msg("/status", thread_id=76))
+    assert "此侧边话题尚未绑定 Muse 会话" in env.tg.sent()[-1]["text"]
+    assert not any(method == "chat.history" for method, _body, _path in env.s.calls[before:])
+
+
+def test_new_topic_service_metadata_is_not_persisted_for_local_commands(env):
+    env.bot.handle_update(msg(None, message_thread_id=75,
+                              forum_topic_created={"name": "/menu"}))
+    assert env.bot.chat_state(OWNER, 75)["telegram_title"] == "/menu"
+    assert not env.bot.state.get("topic_chats", {}).get(env.bot.profile, {}).get(str(OWNER), {})
+
+    env.bot.handle_update(topic_msg("/menu", thread_id=75))
+    env.bot.handle_update(topic_msg("/login", thread_id=75))
+
+    assert not env.bot.state.get("topic_chats", {}).get(env.bot.profile, {}).get(str(OWNER), {})
+    assert env.bot.chat_state(OWNER, 75)["session_id"] is None
+
+
+def test_bot_reload_prunes_legacy_command_only_topic_entries(env):
+    entries = env.bot.state.setdefault("topic_chats", {}).setdefault(env.bot.profile, {})
+    entries[str(OWNER)] = {
+        "26891": {"session_id": None, "title": "/menu", "telegram_title": "/menu"},
+        "26894": {"session_id": None, "title": "/login", "telegram_title": "/login"},
+        "26897": {"session_id": None, "title": "ordinary topic", "telegram_title": "ordinary topic"},
+        "26900": {"session_id": "real-session", "title": "/menu", "telegram_title": "/menu"},
+        "26903": {"session_id": None, "title": "/new", "telegram_title": "/new"},
+    }
+    env.bot.save_state()
+
+    reloaded = tgbot.Bot(FakeTelegram(), muse=tgbot.Muse(connector=env.s.connect),
+                         home=env.bot.home, sync=True)
+
+    topics = reloaded.state["topic_chats"][reloaded.profile][str(OWNER)]
+    assert "26891" not in topics and "26894" not in topics and "26903" not in topics
+    assert topics["26897"]["title"] == "ordinary topic"
+    assert topics["26900"]["session_id"] == "real-session"
+
+
+def test_all_registered_commands_dispatch_before_implicit_topic_start(env, monkeypatch):
+    def unexpected_topic_start(*_args, **_kwargs):
+        pytest.fail("slash command tried to create a topic session")
+
+    monkeypatch.setattr(env.bot, "ensure_topic_session", unexpected_topic_start)
+    monkeypatch.setattr(tgbot.backend, "session_start", unexpected_topic_start)
+    names = sorted(name[4:] for name in dir(env.bot)
+                   if name.startswith("cmd_") and name != "cmd_new")
+    dispatched = []
+    for name in names:
+        monkeypatch.setattr(env.bot, f"cmd_{name}",
+                            lambda *_args, _name=name, **_kwargs: dispatched.append(_name))
+        env.bot.handle_update(topic_msg(f"/{name}", thread_id=74))
+    assert dispatched == names
 
 
 def test_topic_state_write_failure_never_routes_to_main(env, monkeypatch):
@@ -453,7 +547,7 @@ def test_bot_file_sends_use_topic_but_message_edits_do_not(env):
     ("forum_topic_closed", {}, "closed", "Created title"),
     ("forum_topic_reopened", {}, "open", "Created title"),
 ])
-def test_topic_service_updates_are_consumed_and_persisted(env, service, detail, status, title):
+def test_unbound_topic_service_updates_are_consumed_and_cached(env, service, detail, status, title):
     if service != "forum_topic_created":
         env.bot.handle_update(msg(None, message_thread_id=42,
                                   **{"forum_topic_created": {"name": "Created title"}}))
@@ -464,6 +558,7 @@ def test_topic_service_updates_are_consumed_and_persisted(env, service, detail, 
     assert topic["status"] == status
     assert len(env.s.calls) == before
     assert not env.tg.sent("sendMessage")
+    assert not env.bot.state.get("topic_chats", {}).get(env.bot.profile, {}).get(str(OWNER), {})
 
 
 def test_recorded_topic_title_is_used_for_first_side_session(env):

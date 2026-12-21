@@ -382,9 +382,10 @@ def test_panel_approval_and_chat_switch(env):
     assert env.s.decided == [("a1", "deny")]
     press(env, "🏠 主面板")
     press(env, "💬 聊天管理")
+    assert env.bot.chat_state(OWNER, 42)["session_id"] is None
     env.bot.handle_update(topic_msg("/menu"))
     press(env, "💬 聊天管理", thread_id=42)
-    press(env, "🆕 新建聊天")
+    press(env, "🆕 新建聊天", thread_id=42)
     sid = env.bot.chat_state(OWNER, 42)["session_id"]
     assert sid
     env.bot.handle_update(topic_msg("在新聊天中说话"))
@@ -747,7 +748,7 @@ def test_chats_paginate_and_switch(env):
                                "pinned": i == 3, "updated_at_ms": 10**12 + i * 3600000})
     env.bot.handle_update(topic_msg("/chats"))
     b = env.tg.buttons()
-    assert "💬 主聊天" in b and "下一页 ▶" in b
+    assert any(label.startswith("💬 主聊天") for label in b) and "下一页 ▶" in b
     assert list(b)[1] == "📌 chat 3"           # pinned first
     press(env, "下一页 ▶", thread_id=42)
     assert "◀ 上一页" in env.tg.buttons()
@@ -780,7 +781,8 @@ def test_new_rename_archive_delete(env):
     assert env.s.ops[-1] == ("session.delete", {"method": "/api/session/delete", "session_id": sid})
     assert env.bot.chat_state(OWNER, 42)["session_id"] is None
     env.bot.handle_update(topic_msg("/archive"))
-    assert "已归档此侧边话题" in env.tg.sent()[-1]["text"]
+    assert "只能用于分支聊天" in env.tg.sent()[-1]["text"]
+    assert env.bot.chat_state(OWNER, 42)["session_id"] is None
 
 
 def test_history(env):

@@ -79,21 +79,18 @@ COMMANDS = [("menu", "打开 Muse 管理面板")]
 _CURRENT_ROUTE = object()
 
 
-_topics_override = None
-
-
-def private_topics_enabled() -> bool:
+def private_topics_enabled(state=None) -> bool:
     """Opt-in only: some clients create a new topic per message, which
     would split the main conversation into one session per sentence.
     Toggle with /topics on|off (persisted), or MUSE_TG_TOPICS=1."""
-    if _topics_override is not None:
-        return _topics_override
+    if isinstance(state, dict) and isinstance(state.get("private_topics"), bool):
+        return state["private_topics"]
     return os.environ.get("MUSE_TG_TOPICS") == "1"
 
 
-def resolve_private_topic_thread_id(message: dict) -> int | None:
+def resolve_private_topic_thread_id(message: dict, state=None) -> int | None:
     """Return an explicitly identified non-General private topic, else Main."""
-    if not private_topics_enabled():
+    if not private_topics_enabled(state):
         return None
     if not isinstance(message, dict) or message.get("is_topic_message") is not True:
         return None
@@ -796,6 +793,9 @@ class Bot:
         if source.startswith("config ") and "auto_approve" not in cfg:
             return _on_off_state(self.state.get("auto_approve"), True)
         return enabled
+
+    def private_topics_enabled(self):
+        return private_topics_enabled(self.state)
 
     @property
     def auto_allow_once(self):
@@ -1862,7 +1862,7 @@ class Bot:
 
     def on_message(self, msg, uid):
         chat_id = msg["chat"]["id"]
-        thread_id = resolve_private_topic_thread_id(msg)
+        thread_id = resolve_private_topic_thread_id(msg, self.state)
         with self.route_context(chat_id, thread_id):
             return self._on_message(msg, uid, thread_id)
 
@@ -1923,7 +1923,7 @@ class Bot:
     def on_callback(self, cq, uid):
         message = cq.get("message") or {}
         chat_id = message.get("chat", {}).get("id") or uid
-        thread_id = resolve_private_topic_thread_id(message)
+        thread_id = resolve_private_topic_thread_id(message, self.state)
         with self.route_context(chat_id, thread_id):
             return self._on_callback(cq, uid, chat_id)
 
@@ -3431,16 +3431,14 @@ class Bot:
         respond = reply or self.send
         a = arg.strip().lower()
         if a in ("on", "off"):
-            global _topics_override
-            _topics_override = a == "on"
             with self.lock:
-                self.state["private_topics"] = _topics_override
+                self.state["private_topics"] = a == "on"
                 self.save_state()
             self.configure_private_topics()
         elif a not in ("", "status"):
             return respond(chat_id, "用法：/topics on|off|status")
         respond(chat_id, "私聊话题已<b>开启</b>，侧边话题是独立会话，主对话在 General。"
-                if private_topics_enabled() else
+                if self.private_topics_enabled() else
                 "私聊话题已<b>关闭</b>，所有消息都进主对话。发 /topics on 可开启。")
 
     def cmd_autoapprove(self, chat_id, arg, reply=None, **_):
@@ -4165,10 +4163,10 @@ class Bot:
     def configure_private_topics(self, me=None):
         """Best-effort Bot API 10.5 defaults; topic support never gates startup.
 
-        Topics are opt-in (MUSE_TG_TOPICS=1). By default actively turn
-        them off so clients that auto-create a topic per message cannot
-        split the main conversation."""
-        if not private_topics_enabled():
+        Topics are off unless enabled by saved state or MUSE_TG_TOPICS=1.
+        By default actively turn them off so clients that auto-create a
+        topic per message cannot split the main conversation."""
+        if not self.private_topics_enabled():
             try:
                 setter = getattr(self.api, "set_my_settings", None)
                 settings = {"has_topics_enabled": False,
@@ -4178,7 +4176,7 @@ class Bot:
                     setter(**settings)
                 else:
                     self.api.call("setMySettings", **settings)
-                log.info("private topic mode disabled (set MUSE_TG_TOPICS=1 to enable)")
+                log.info("private topic mode disabled (use /topics on to enable)")
             except Exception as e:  # noqa: BLE001
                 log.warning("disabling private topics failed: %s", e)
             return {"enabled": False, "sidebar": False,
@@ -4294,9 +4292,6 @@ class Bot:
     def run(self):
         get_me = getattr(self.api, "get_me", None)
         me = get_me() if get_me else self.api.call("getMe")
-        global _topics_override
-        if isinstance(self.state.get("private_topics"), bool):
-            _topics_override = self.state["private_topics"]
         self.configure_private_topics(me)
         log.info("bot @%s up (muse-cli %s, profile %s, owner %s, %d allowed)",
                  me.get("username"), __version__, self.profile, self.owner, len(self.allowed))

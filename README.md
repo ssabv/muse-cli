@@ -453,7 +453,7 @@ muse-cli auth list --json
 
 ## Telegram bot
 
-General 永远绑定 Muse Main（session_id=None）。机器人启动时尝试开启 Bot API 10.5 私聊话题和侧边栏；设置失败时仍可正常使用 Main 私聊。只有正向确认的、用户手动创建的非 General 话题才获得独立 side session，并按 profile、Telegram chat 和 topic ID 隔离。话题服务消息只更新标题及开/关闭状态，不发送给 Muse。General 中的 /new 仅作提示；侧边话题中的 /new 会创建新的 side session。用 /topics 查看映射，或在话题中用 /topic clear 解除映射。
+General 永远绑定 Muse Main（session_id=None）。私聊话题默认关闭，避免部分客户端为每条消息自动创建话题而拆分主对话；用 `/topics on|off|status` 开关。此设置保存在 `telegram-state.json`，仅在尚未保存开关时才使用 `MUSE_TG_TOPICS=1` 环境默认值。开启后机器人尝试配置 Bot API 10.5 私聊话题和侧边栏；设置失败时仍可正常使用 Main 私聊。只有正向确认的、用户手动创建的非 General 话题才获得独立 side session，并按 profile、Telegram chat 和 topic ID 隔离。话题服务消息只更新标题及开/关闭状态，不发送给 Muse。General 中的 /new 仅作提示；侧边话题中的 /new 会创建新的 side session。用 `/topic` 查看映射，或在话题中用 `/topic clear` 解除映射。
 
 发送 `/menu`（或在 Telegram 的命令菜单中点选它）即可打开管理面板、下载文件、处理审批或修改设置。General 固定绑定 Muse 主对话；侧边栏手动新建的非 General 私聊话题则使用独立 side session。直接发送文字、照片或文件会进入当前路由。面板只在主动调用时出现，可用「收起面板」关闭。
 
@@ -524,7 +524,8 @@ hop is about 0.1 s.
 | `/stop` | stop Muse's current turn (the app's Stop button, `chat.cancel`) |
 | `/chats` | browse Muse sessions within a side topic; General remains fixed |
 | `/main`, `/new [title]` | show General routing / reset the current side topic session |
-| `/topics`, `/topic [clear]` | list topic mappings / show or unbind the current topic |
+| `/topic [clear]` | list topic mappings / show or unbind the current topic |
+| `/topics on\|off\|status` | enable or disable private topics (off by default; saved in `telegram-state.json`) |
 | `/history [N]`, `/unread` | last N messages here / unread counts |
 | `/rename <title>`, `/pin`, `/unpin`, `/archive`, `/unarchive`, `/delete` | manage the current side chat (`/delete` asks first) |
 | `/approvals` | pending approvals with Always allow / Deny buttons |

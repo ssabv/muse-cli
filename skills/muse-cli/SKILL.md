@@ -394,7 +394,7 @@ files; `rm` requires `--yes`.
 
 ## Telegram bot
 
-General always routes to Muse Main (session_id=None). The bot tries to enable Bot API 10.5 private topics, user topic creation, and the sidebar at startup; rejected settings leave ordinary Main chat available. Missing or ambiguous topic metadata, including message_thread_id=1, fails closed to Main. Only explicitly confirmed non-General topics receive side sessions isolated by profile, chat, and topic ID. Topic service updates keep titles and open/closed state without sending them to Muse. /new in General does not create a session; in a topic it resets that side session. /topics lists mappings and /topic clear unbinds the current topic.
+General always routes to Muse Main (session_id=None). Private topics are off by default; `/topics on|off|status` controls the feature, and the saved value in `telegram-state.json` takes precedence over the `MUSE_TG_TOPICS=1` environment default. When enabled, the bot tries to configure Bot API 10.5 private topics, user topic creation, and the sidebar at startup; rejected settings leave ordinary Main chat available. Missing or ambiguous topic metadata, including message_thread_id=1, fails closed to Main. Only explicitly confirmed non-General topics receive side sessions isolated by profile, chat, and topic ID. Topic service updates keep titles and open/closed state without sending them to Muse. /new in General does not create a session; in a topic it resets that side session. /topic lists mappings and /topic clear unbinds the current topic.
 
 Operate Muse from Telegram (chat with streamed replies, buttons for Muse's
 questions, photos/files into System Files `telegram-inbox/`, chats,

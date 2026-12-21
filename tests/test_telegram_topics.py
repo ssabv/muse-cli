@@ -12,6 +12,11 @@ from test_telegram import (APPROVAL, OWNER, TOKEN, FakeTelegram, _wait_until, en
                            press, snapshot, topic_msg)
 
 
+@pytest.fixture(autouse=True)
+def _enable_private_topics(monkeypatch):
+    monkeypatch.setenv("MUSE_TG_TOPICS", "1")
+
+
 @pytest.mark.parametrize(("fields", "expected"), [
     ({}, None),
     ({"message_thread_id": 42}, None),
@@ -24,15 +29,58 @@ from test_telegram import (APPROVAL, OWNER, TOKEN, FakeTelegram, _wait_until, en
     ({"is_topic_message": True, "message_thread_id": True}, None),
     ({"is_topic_message": True, "message_thread_id": 42}, 42),
 ])
-def test_private_topic_resolution_fails_closed(fields, expected):
+def test_private_topic_resolution_fails_closed(fields, expected, monkeypatch):
+    monkeypatch.setenv("MUSE_TG_TOPICS", "1")
     assert tgbot.resolve_private_topic_thread_id(fields) == expected
 
 
-def test_non_private_topic_payload_is_not_resolved():
+def test_non_private_topic_payload_is_not_resolved(monkeypatch):
+    monkeypatch.setenv("MUSE_TG_TOPICS", "1")
     assert tgbot.resolve_private_topic_thread_id({
         "is_topic_message": True, "message_thread_id": 42,
         "chat": {"type": "supergroup"},
     }) is None
+
+
+def test_private_topics_are_disabled_without_environment_or_saved_setting(monkeypatch):
+    monkeypatch.delenv("MUSE_TG_TOPICS", raising=False)
+    if hasattr(tgbot, "_topics_override"):
+        monkeypatch.setattr(tgbot, "_topics_override", None)
+
+    assert tgbot.private_topics_enabled() is False
+
+
+def test_topics_setting_is_isolated_between_bot_instances(env, monkeypatch):
+    monkeypatch.delenv("MUSE_TG_TOPICS", raising=False)
+    if hasattr(tgbot, "_topics_override"):
+        monkeypatch.setattr(tgbot, "_topics_override", None)
+    env.bot.state.pop("private_topics", None)
+    env.bot.save_state()
+    other = tgbot.Bot(FakeTelegram(), muse=env.bot.muse, home=env.bot.home, sync=True)
+
+    env.bot.cmd_topics(OWNER, "on")
+    other.cmd_topics(OWNER, "status")
+
+    assert "关闭" in other.api.sent()[-1]["text"]
+
+
+def test_saved_topics_setting_overrides_environment(env, monkeypatch):
+    monkeypatch.setenv("MUSE_TG_TOPICS", "1")
+    env.bot.cmd_topics(OWNER, "off")
+    bot = tgbot.Bot(FakeTelegram(), muse=env.bot.muse, home=env.bot.home, sync=True)
+    if hasattr(tgbot, "_topics_override"):
+        monkeypatch.setattr(tgbot, "_topics_override", None)
+
+    bot.cmd_topics(OWNER, "status")
+
+    assert "关闭" in bot.api.sent()[-1]["text"]
+
+
+def test_settings_panel_shows_effective_topics_setting(env):
+    env.bot.handle_update(msg("/menu"))
+    press(env, "⚙️ 设置")
+
+    assert "🧵 私聊话题 · 开" in env.tg.buttons()
 
 
 def test_general_always_uses_main_even_with_legacy_chat_mapping(env):

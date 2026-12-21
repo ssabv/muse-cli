@@ -9,7 +9,7 @@ HELP = """<b>Telegram 上的 Muse</b>
 直接发消息即可在当前会话和 Muse 聊天。发送照片或文件会保存到 Muse 的系统文件目录 <code>telegram-inbox/</code>，并通知 Muse。
 
 <b>会话</b>
-/chats 切换侧边会话 · /main 查看主对话 · /new [标题]（仅侧边话题）重置会话 · /topics 查看话题映射 · /topic clear [ID] 解除映射
+/chats 切换侧边会话 · /main 查看主对话 · /new [标题]（仅侧边话题）重置会话 · /topic 查看话题映射或解除映射
 /history [条数] 历史消息 · /unread 未读消息数 · /stop 停止当前任务
 /rename &lt;标题&gt; 重命名 · /pin 置顶 · /unpin 取消置顶 · /archive 归档 · /unarchive 取消归档 · /delete 删除
 
@@ -195,7 +195,7 @@ def show(bot, chat_id, mid, page, uid):
         if uid == bot.owner:
             rows[0].append(switch("🔐 自动审批", "autoapprove", bot.auto_approve))
             rows.append([switch("仅这一次备用审批", "autoapprove", bot.auto_allow_once, "once "),
-                         switch("🧵 私聊话题", "topics", bot.state.get("private_topics") is True)])
+                         switch("🧵 私聊话题", "topics", bot.private_topics_enabled())])
         if uid == bot.owner and chat_id == uid:
             rows.append([action(bot, "👤 切换配置", "profile", back=page),
                          action(bot, "🔑 更新登录", "login", back=page)])

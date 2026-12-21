@@ -9,7 +9,7 @@ HELP = """<b>Telegram 上的 Muse</b>
 直接发消息即可在当前会话和 Muse 聊天。发送照片或文件会保存到 Muse 的系统文件目录 <code>telegram-inbox/</code>，并通知 Muse。
 
 <b>会话</b>
-/chats 切换侧边会话 · /main 查看主对话 · /new [标题]（仅侧边话题）重置会话 · /topic 查看话题映射或解除映射
+/chats 切换侧边会话 · /main 查看主对话 · /new [标题] 新建分支聊天
 /history [条数] 历史消息 · /unread 未读消息数 · /stop 停止当前任务
 /rename &lt;标题&gt; 重命名 · /pin 置顶 · /unpin 取消置顶 · /archive 归档 · /unarchive 取消归档 · /delete 删除
 
@@ -18,7 +18,6 @@ HELP = """<b>Telegram 上的 Muse</b>
 /autoapprove on|off|status 管理自动审批
 /autoapprove once on|off|status 管理仅本次允许的备用选项
 /watch on|off 开关实时进度转发
-/topics on|off|status 开关私聊话题（默认关）
 /files 最近文件 · /feed 动态 · /goals 目标列表 · /goal &lt;ID&gt; 目标详情 · /ideas 点子 · /usage 套餐用量 · /wake 唤醒虚拟机
 
 <b>系统文件</b>
@@ -155,9 +154,8 @@ def show(bot, chat_id, mid, page, uid):
         chat = bot.chat_state(chat_id)
         thread_id = bot.current_thread_id(chat_id)
         if thread_id is None:
-            title = "主对话（General） · session_id=None"
-            rows = [[action(bot, "未读消息", "unread", back=page)],
-                    [action(bot, "查看侧边话题", "topic", back=page)]]
+            title = chat.get("title") or "主聊天"
+            rows = [[action(bot, "未读消息", "unread", back=page)]]
         else:
             title = f"侧边话题 · {chat.get('title') or thread_id} · ID {thread_id}"
             rows = [[action(bot, "未读消息", "unread", back=page),

@@ -959,6 +959,7 @@ class Bot:
                 if not session_id:
                     raise RuntimeError("Muse 未返回 side session ID")
                 topic.update(session_id=session_id, title=title, updated_at=self.clock())
+                topic["side_session_enabled"] = True
                 if created_topic:
                     stored = self._topic_state(chat_id, thread_id, create=True)
                     stored.update(topic)
@@ -1003,6 +1004,8 @@ class Bot:
                     if session_id is None else (title or f"话题 {thread_id}")
                 topic.update(session_id=session_id, title=mapped_title,
                              updated_at=self.clock())
+                if session_id:
+                    topic["side_session_enabled"] = True
                 self.save_state()
             self.ensure_monitors()
             return
@@ -1023,6 +1026,7 @@ class Bot:
                 return False
             topic.update(session_id=None,
                          title=topic.get("telegram_title") or f"话题 {thread_id}",
+                         side_session_enabled=bool(topic.get("side_session_enabled") or current_session),
                          updated_at=self.clock())
             self.save_state()
         self.ensure_monitors()
@@ -1982,8 +1986,17 @@ class Bot:
         thread_id = self.current_thread_id(chat_id)
         route_key = self.route_key(chat_id, thread_id)
         if thread_id is not None and job[0] == "text":
+            # Topics are folders by default: Telegram creates a new topic
+            # for every message from All Messages, so auto-creating a
+            # session per topic splits the main conversation sentence by
+            # sentence. Only topics branched via /new get their own
+            # session; the rest route to Main.
+            topic = self._topic_state(chat_id, thread_id)
+            if topic is None:
+                topic = self._pending_topic(self._topic_marker(chat_id, thread_id))
             try:
-                self.ensure_topic_session(chat_id, thread_id, job[1])
+                if topic and (topic.get("session_id") or topic.get("side_session_enabled")):
+                    self.ensure_topic_session(chat_id, thread_id, job[1])
             except RuntimeError as error:
                 return self.send(chat_id, str(error), html=False)
         with self.lock:
@@ -3216,6 +3229,7 @@ class Bot:
             return respond(chat_id, "General 固定为主对话；如需开启侧边临时会话，请在侧边栏手动新建一个话题。")
         with self.lock:
             topic = self._topic_state(chat_id, thread_id, create=True)
+            topic["side_session_enabled"] = True
             if arg.strip():
                 topic["title"] = arg.strip()[:120]
                 topic["updated_at"] = self.clock()

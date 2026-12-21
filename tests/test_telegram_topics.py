@@ -97,14 +97,16 @@ def test_general_always_uses_main_even_with_legacy_chat_mapping(env):
 
 def test_side_topic_creates_once_reuses_and_survives_restart(env):
     env.bot.handle_update(topic_msg("first message"))
+    assert env.bot.chat_state(OWNER, 42)["session_id"] is None
+    assert env.s.sent_texts == [(None, "first message")]
+    env.bot.handle_update(topic_msg("/new first message"))
     state = env.bot.chat_state(OWNER, 42)
     assert state["session_id"]
     assert state["title"] == "first message"
     assert all(key in state for key in ("created_at", "updated_at"))
     assert os.stat(tgbot.state_path(env.bot.home)).st_mode & 0o777 == 0o600
     env.bot.handle_update(topic_msg("second message"))
-    assert env.s.sent_texts == [(state["session_id"], "first message"),
-                                (state["session_id"], "second message")]
+    assert env.s.sent_texts == [(None, "first message"), (state["session_id"], "second message")]
     assert sum(call[0] == "session.start" for call in env.s.calls) == 1
     bot = tgbot.Bot(FakeTelegram(), muse=tgbot.Muse(connector=env.s.connect),
                     home=env.bot.home, sync=True)
@@ -114,9 +116,9 @@ def test_side_topic_creates_once_reuses_and_survives_restart(env):
 
 def test_topics_and_profiles_are_isolated_by_full_route(env, monkeypatch):
     env.bot.conf["allowed_user_ids"].append(2002)
-    env.bot.handle_update(topic_msg("A", thread_id=42))
-    env.bot.handle_update(topic_msg("B", thread_id=43))
-    env.bot.handle_update(topic_msg("C", thread_id=42, user=2002))
+    env.bot.handle_update(topic_msg("/new A", thread_id=42))
+    env.bot.handle_update(topic_msg("/new B", thread_id=43))
+    env.bot.handle_update(topic_msg("/new C", thread_id=42, user=2002))
     first = env.bot.chat_state(OWNER, 42)["session_id"]
     second = env.bot.chat_state(OWNER, 43)["session_id"]
     other_chat = env.bot.chat_state(2002, 42)["session_id"]
@@ -159,7 +161,7 @@ def test_topic_session_start_failure_reports_in_original_topic(env, monkeypatch)
         raise RuntimeError("gateway unavailable")
 
     monkeypatch.setattr(tgbot.backend, "session_start", fail)
-    env.bot.handle_update(topic_msg("try this"))
+    env.bot.handle_update(topic_msg("/new try this"))
     assert not env.s.sent_texts
     assert "请稍后重试" in env.tg.sent()[-1]["text"]
     assert env.tg.sent()[-1]["message_thread_id"] == 42
@@ -364,6 +366,7 @@ def test_removed_allowlist_dm_routes_are_filtered_after_bot_reload(env):
     user_id = 2002
     env.bot.conf["allowed_user_ids"].append(user_id)
     env.bot.handle_update(msg("main route", user=user_id))
+    env.bot.handle_update(topic_msg("/new side route", user=user_id))
     env.bot.handle_update(topic_msg("side route", user=user_id))
     side_session = env.bot.chat_state(user_id, 42)["session_id"]
     assert side_session
@@ -503,7 +506,7 @@ def test_revoked_user_stop_callback_cannot_recreate_unbound_side_session(env):
     user_id = 2002
     thread_id = 42
     env.bot.conf["allowed_user_ids"].append(user_id)
-    env.bot.handle_update(topic_msg("create then unbind", user=user_id, thread_id=thread_id))
+    env.bot.handle_update(topic_msg("/new create then unbind", user=user_id, thread_id=thread_id))
     assert env.bot.chat_state(user_id, thread_id)["session_id"]
     env.bot.unbind_topic_session(user_id, thread_id)
     env.bot.conf["allowed_user_ids"].remove(user_id)
@@ -587,8 +590,10 @@ def test_side_panel_close_clears_prompt_by_route_key(env):
 
 
 def test_topic_callback_and_background_reply_keep_thread(env):
-    env.bot.handle_update(topic_msg("first"))
+    env.bot.handle_update(topic_msg("/new first"))
     sid = env.bot.chat_state(OWNER, 42)["session_id"]
+    env.bot.handle_update(topic_msg("first"))
+    assert env.s.sent_texts[-1] == (sid, "first")
     callback = {"update_id": 3, "callback_query": {
         "id": "answer", "from": {"id": OWNER},
         "data": env.bot.cb("answer", "continue"),
@@ -651,7 +656,7 @@ def test_unbound_topic_service_updates_are_consumed_and_cached(env, service, det
 def test_recorded_topic_title_is_used_for_first_side_session(env):
     env.bot.handle_update(msg(None, message_thread_id=42,
                               forum_topic_created={"name": "Planning"}))
-    env.bot.handle_update(topic_msg("please plan"))
+    env.bot.handle_update(topic_msg("/new"))
     assert env.s.sessions[-1]["title"] == "Planning"
     assert env.bot.chat_state(OWNER, 42)["title"] == "Planning"
 
@@ -669,7 +674,7 @@ def test_deleting_side_session_reuses_telegram_topic_title(env):
     assert env.bot.chat_state(OWNER)["title"] == "主对话（General）"
     env.bot.handle_update(topic_msg("fresh message"))
     new_session = env.bot.chat_state(OWNER, 42)["session_id"]
-    assert new_session != old_session
+    assert new_session and new_session != old_session
     assert env.s.sessions[-1]["title"] == "Planning"
 
 
@@ -680,6 +685,7 @@ def test_deleting_untitled_side_session_uses_next_message_summary(env):
     press(env, "🗑 确认删除", thread_id=42)
     assert env.bot.chat_state(OWNER, 42)["title"] == "话题 42"
     env.bot.handle_update(topic_msg("new summary"))
+    assert env.bot.chat_state(OWNER, 42)["session_id"]
     assert env.s.sessions[-1]["title"] == "new summary"
 
 

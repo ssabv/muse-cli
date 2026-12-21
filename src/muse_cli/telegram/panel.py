@@ -18,6 +18,7 @@ HELP = """<b>Telegram 上的 Muse</b>
 /autoapprove on|off|status 管理自动审批
 /autoapprove once on|off|status 管理仅本次允许的备用选项
 /watch on|off 开关实时进度转发
+/topics on|off|status 开关私聊话题（默认关）
 /files 最近文件 · /feed 动态 · /goals 目标列表 · /goal &lt;ID&gt; 目标详情 · /ideas 点子 · /usage 套餐用量 · /wake 唤醒虚拟机
 
 <b>系统文件</b>
@@ -193,7 +194,8 @@ def show(bot, chat_id, mid, page, uid):
         rows = [[switch("👀 进度转发", "watch", bot.state.get("watch"))]]
         if uid == bot.owner:
             rows[0].append(switch("🔐 自动审批", "autoapprove", bot.auto_approve))
-            rows.append([switch("仅这一次备用审批", "autoapprove", bot.auto_allow_once, "once ")])
+            rows.append([switch("仅这一次备用审批", "autoapprove", bot.auto_allow_once, "once "),
+                         switch("🧵 私聊话题", "topics", bot.state.get("private_topics") is True)])
         if uid == bot.owner and chat_id == uid:
             rows.append([action(bot, "👤 切换配置", "profile", back=page),
                          action(bot, "🔑 更新登录", "login", back=page)])
@@ -228,7 +230,7 @@ def show(bot, chat_id, mid, page, uid):
 def run(bot, chat_id, mid, uid, name, arg, back):
     """Reuse normal command handlers and their sender authorization."""
     def reply(dest, text, markup=None, html=True, **_):
-        if name in ("watch", "autoapprove"):
+        if name in ("watch", "autoapprove", "topics"):
             return show(bot, dest, mid, "settings", uid)
         rows = (markup or {}).get("inline_keyboard", [])
         if name == "login" and uid == chat_id == bot.owner:

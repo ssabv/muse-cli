@@ -883,6 +883,13 @@ class Bot:
                     return {"session_id": None, "title": f"话题 {thread_id}",
                             "thread_id": thread_id}
                 return {**topic, "thread_id": thread_id}
+        if not private_topics_enabled(self.state):
+            # Topics off: classic mode, the DM itself can switch between
+            # Main and side chats via 聊天管理.
+            with self.lock:
+                chat = self.state.get("chats", {}).get(self.profile, {}).get(str(chat_id)) or {}
+            return {"session_id": chat.get("session_id"),
+                    "title": chat.get("title") or "主聊天", "thread_id": None}
         return {"session_id": None, "title": "主对话（General）", "thread_id": None}
 
     def remember_main_chat(self, chat_id):
@@ -3225,6 +3232,14 @@ class Bot:
     def cmd_new(self, chat_id, arg, reply=None, **_):
         respond = reply or self.send
         thread_id = self.current_thread_id(chat_id)
+        if thread_id is None and not private_topics_enabled(self.state):
+            with self.muse.gw() as g:
+                d = backend.session_start(g, arg.strip() or None)
+            sid = d.get("session_id") or d.get("id") or (d.get("session") or {}).get("session_id")
+            if not sid:
+                return respond(chat_id, "⚠️ Muse 未返回会话 ID。")
+            self.set_chat(chat_id, sid, arg.strip() or "新聊天")
+            return respond(chat_id, f"🆕 已进入新的分支聊天：<b>{esc(arg.strip() or '新聊天')}</b>")
         if thread_id is None:
             return respond(chat_id, "General 固定为主对话；如需开启侧边临时会话，请在侧边栏手动新建一个话题。")
         with self.lock:
@@ -3279,7 +3294,7 @@ class Bot:
         self.show_chats(chat_id, None, 0)
 
     def show_chats(self, chat_id, mid, page, from_panel=False):
-        if self.current_thread_id(chat_id) is None:
+        if self.current_thread_id(chat_id) is None and private_topics_enabled(self.state):
             text = ("General 固定绑定 Muse 主对话，不能切换为 side session。"
                     "请在 Telegram 侧边栏手动新建话题，机器人会为该话题创建独立会话。")
             rows = [[panel.action(self, "查看侧边话题映射", "topic", back="chats")]]
@@ -3318,7 +3333,7 @@ class Bot:
         self.show_chats(chat_id, mid, page, from_panel)
 
     def cb_open(self, chat_id, mid, session_id, title, from_panel=False):
-        if self.current_thread_id(chat_id) is None:
+        if self.current_thread_id(chat_id) is None and private_topics_enabled(self.state):
             return self.send(chat_id, "General 固定为主对话；只有侧边话题可以绑定 side session。")
         self.set_chat(chat_id, session_id, title)
         if from_panel:

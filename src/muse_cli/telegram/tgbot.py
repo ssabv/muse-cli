@@ -79,8 +79,16 @@ COMMANDS = [("menu", "打开 Muse 管理面板")]
 _CURRENT_ROUTE = object()
 
 
+def private_topics_enabled() -> bool:
+    """Opt-in only: some clients create a new topic per message, which
+    would split the main conversation into one session per sentence."""
+    return os.environ.get("MUSE_TG_TOPICS") == "1"
+
+
 def resolve_private_topic_thread_id(message: dict) -> int | None:
     """Return an explicitly identified non-General private topic, else Main."""
+    if not private_topics_enabled():
+        return None
     if not isinstance(message, dict) or message.get("is_topic_message") is not True:
         return None
     chat = message.get("chat")
@@ -4133,7 +4141,27 @@ class Bot:
             log.warning("setMyCommands failed: %s", e)
 
     def configure_private_topics(self, me=None):
-        """Best-effort Bot API 10.5 defaults; topic support never gates startup."""
+        """Best-effort Bot API 10.5 defaults; topic support never gates startup.
+
+        Topics are opt-in (MUSE_TG_TOPICS=1). By default actively turn
+        them off so clients that auto-create a topic per message cannot
+        split the main conversation."""
+        if not private_topics_enabled():
+            try:
+                setter = getattr(self.api, "set_my_settings", None)
+                settings = {"has_topics_enabled": False,
+                            "allows_users_to_create_topics": False,
+                            "has_topic_sidebar": False}
+                if setter:
+                    setter(**settings)
+                else:
+                    self.api.call("setMySettings", **settings)
+                log.info("private topic mode disabled (set MUSE_TG_TOPICS=1 to enable)")
+            except Exception as e:  # noqa: BLE001
+                log.warning("disabling private topics failed: %s", e)
+            return {"enabled": False, "sidebar": False,
+                    "allows_users_to_create_topics": False,
+                    "configured": False, "opt_in": False}
         status = {"enabled": False, "sidebar": False,
                   "allows_users_to_create_topics": False,
                   "group_privacy": "unchanged (private-chat-only connector)"}

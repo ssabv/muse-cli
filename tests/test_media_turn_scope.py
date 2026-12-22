@@ -57,7 +57,8 @@ def test_a_released_claim_is_retryable_within_its_turn(bot):
     bot.claim_media(OWNER, None, 8404, ZIP, turn_seq=8329)
     bot.release_media(OWNER, None, 8404, ZIP, turn_seq=8329)
     assert bot.claim_media(OWNER, None, 8404, ZIP, turn_seq=8329) is True
-    assert bot.claim_media(OWNER, None, 8404, ZIP, turn_seq=8463) is True   # other turn untouched
+    # other turn untouched (its own seq: one seq is one message occurrence)
+    assert bot.claim_media(OWNER, None, 8464, ZIP, turn_seq=8463) is True
 
 
 def test_three_concurrent_turns_send_the_file_once(bot):

@@ -21,7 +21,7 @@ import urllib.parse
 
 from . import __version__, browsers
 from .gateway import (Gateway, AuthError, GatewayError, RETRYABLE_UPGRADE_STATUS,
-                      create_invite, fetch_access_token, fetch_hatch_token,
+                      create_invite, fetch_access_token, fetch_hatch_token, media_path,
                       fetch_invite, fetch_session_info, fetch_subscription,
                       redeem_invite_code, load_cookies)
 from .update import cmd_update, finish_update_check, start_update_check
@@ -895,6 +895,21 @@ def cmd_history(args):
 _SANDBOX_RE = re.compile(r"sandbox://[^\s)\]\"'>]+")
 
 
+def resource_identity(item):
+    """Canonical identity of one produced file, across its path spellings.
+
+    The same file arrives as sandbox://workspace/x.zip in reply text and as
+    https://<vm>/media/raw/workspace/x.zip in resources/variants; both map
+    to /media/raw/workspace/x.zip, so dedupe on that, never on the raw
+    string (string dedupe sent the file once per spelling).
+    """
+    try:
+        return media_path(item)
+    except (ValueError, AttributeError):
+        path = item.get("path") if isinstance(item, dict) else item
+        return str(path or "").split("?", 1)[0].rstrip("/")
+
+
 def event_resources(ev):
     """List the downloadable files referenced by one history event."""
     p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
@@ -910,7 +925,9 @@ def event_resources(ev):
             return
         if item.get("missing"):
             return
-        r = found.setdefault(path, {"path": path})
+        r = found.setdefault(resource_identity(item), {"path": path})
+        if path.startswith("sandbox://") and not str(r.get("path", "")).startswith("sandbox://"):
+            r["path"] = path    # prefer the sandbox spelling for downloads
         r.setdefault("kind", kind)
         for k in ("mime", "byte_len", "label", "variants"):
             if item.get(k) is not None:

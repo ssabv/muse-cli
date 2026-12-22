@@ -47,6 +47,7 @@ log = logging.getLogger("muse_cli.telegram")
 
 CONFIG_NAME = "telegram.json"
 STATE_NAME = "telegram-state.json"
+LOCK_NAME = "telegram.lock"
 INBOX = "telegram-inbox"
 EDIT_INTERVAL = 1.0          # seconds between edits of a streaming reply
 PREVIEW_MIN_INTERVAL = 0.25  # Telegram edits are never sent more frequently than this
@@ -620,18 +621,33 @@ MEDIA_EVENTS = ("message.assistant", "delta.presentation")
 def media_from_events(events, after_seq=0, upto=None):
     """[(seq, resource)] for files Muse showed after AFTER_SEQ (<= UPTO), oldest
     first: image/video/audio/file presentations (delta.presentation, e.g. a
-    generated image) and sandbox files referenced by replies. One entry per path."""
-    out, seen = [], set()
-    for e in sorted(events, key=lambda e: e.get("seq") or 0):
+    generated image) and sandbox files referenced by replies.
+
+    One entry per file occurrence: the same canonical file (sandbox:// and
+    /media/raw/ spellings are one file) referenced again with no user
+    message in between is the same occurrence; referenced again after a
+    user message it is a rebuilt file and gets its own entry. Grouping by
+    "is there a user seq between the two references" is stable across
+    history window sizes -- a window holding both references also holds
+    everything between them -- unlike deriving an absolute turn anchor
+    from whatever the window happens to contain.
+    """
+    ordered = sorted(events, key=lambda e: e.get("seq") or 0)
+    user_seqs = sorted(e.get("seq") or 0 for e in ordered
+                       if e.get("event_name") == "message.user")
+    out, last_seen = [], {}     # identity -> seq of its latest occurrence kept
+    for e in ordered:
         seq = e.get("seq") or 0
         if seq <= (after_seq or 0) or (upto is not None and seq > upto):
             continue
         if e.get("event_name") not in MEDIA_EVENTS:
             continue
         for r in backend.event_resources(e):
-            if r["path"] in seen:
-                continue
-            seen.add(r["path"])
+            identity = backend.resource_identity(r)
+            prev = last_seen.get(identity)
+            if prev is not None and not any(prev < u < seq for u in user_seqs):
+                continue        # same occurrence, second reference/spelling
+            last_seen[identity] = seq
             out.append((seq, r))
     return out
 
@@ -705,6 +721,7 @@ class Bot:
         self.media_send_queues = {}  # route key -> FIFO of media jobs
         self.media_send_active = set()
         self._pending_media = set()  # claims reserved but not actually delivered
+        self._instance_lock = None   # held flock fd while run() is active
         self.muse = muse or Muse()
         self.muse.on_auth_error = self.auth_problem
         self.muse.on_auth_ok = self.auth_ok
@@ -752,6 +769,7 @@ class Bot:
         self.state.setdefault("auto_allow_once", False)  # fallback toggle, default off
         self.state.setdefault("watch", False)
         self.state.setdefault("sent_media", [])
+        self.state.setdefault("media_claims", [])
         self.state.setdefault("media_failures", {})
         self.state.setdefault("sent_ledger", {})
         prof = self.state.get("profile")
@@ -763,6 +781,7 @@ class Bot:
         self.state["profile"] = backend.active_profile()
         self.prune_command_topics()
         self.migrate_legacy_ledger()
+        self.migrate_legacy_media_claims()
         self.prune_ledger()
 
     # -- config / state -------------------------------------------------------
@@ -1425,22 +1444,146 @@ class Bot:
             return fallback
         return seq if seq is not None else 0
 
+    # -- media claims: one persisted record per file occurrence ---------------
+    # A file occurrence is identified by whichever stable facts a path knows:
+    # the history seq of the message showing it, and/or the user seq of the
+    # turn that produced it. The live delta view knows only the turn, the
+    # background sweep knows only the seq (plus a turn *hint* derived from
+    # its history window), turn-end knows both. The old key embedded the
+    # derived turn, so a different history window size derived a different
+    # turn and the same file was claimed -- and sent -- again. Now the
+    # first claim persists a record; later views resolve to that record by
+    # seq alias, turn anchor, or (sweep hint unknown) same canonical path
+    # and size with no user message known between, and bind their seq/turn
+    # into it. A same-named rebuild in a later turn has a newer turn anchor
+    # (or a known user seq between it and the old record) and claims fresh.
+    def migrate_legacy_media_claims(self):
+        """Seed claim records from pre-fix sent_media keys (profile|chat|
+        session|t<turn>|path) so upgrading does not resend the last files."""
+        with self.lock:
+            if self.state.get("media_claims"):
+                return
+            records = []
+            for key in self.state.get("sent_media", []):
+                parts = str(key).split("|", 4)
+                if len(parts) != 5 or not parts[3].startswith("t"):
+                    continue
+                profile, chat_id, session_id, turn, path = parts
+                try:
+                    turn_seq = int(turn[1:]) or None
+                    chat = int(chat_id)
+                except ValueError:
+                    continue
+                identity = backend.resource_identity(path)
+                records.append({
+                    "key": f"v2|{profile}|{chat}|{session_id}|t{turn_seq or 0}|{identity}",
+                    "profile": profile, "chat": chat, "session": session_id,
+                    "identity": identity, "seqs": [], "turn_seq": turn_seq,
+                    "byte_len": None, "state": "sent", "claimed_at": self.clock()})
+            if records:
+                self.state["media_claims"] = records[-500:]
+                self.state["sent_media"] = [r["key"] for r in records[-500:]]
+                self.save_state()
+
+    @staticmethod
+    def _byte_len_compatible(record, r):
+        known, new = record.get("byte_len"), r.get("byte_len")
+        return known is None or new is None or int(known) == int(new)
+
+    def _resolve_media_record(self, chat_id, session_id, seq, r, profile=None,
+                              turn_seq=None):
+        """The persisted claim record for this file occurrence, or None.
+
+        Caller holds self.lock. TURN_SEQ is a hint when it equals SEQ (the
+        sweep could not see the turn's user message in its window): then it
+        proves nothing and matching falls back to path+size. A hint older
+        than SEQ is a real turn boundary: an old record from before it is a
+        previous occurrence, not this one.
+        """
+        profile = profile or self.profile
+        session_id = session_id or MAIN
+        identity = backend.resource_identity(r)
+        hint_known = turn_seq is not None and (seq is None or turn_seq < seq)
+        candidates = [rec for rec in self.state.get("media_claims", [])
+                      if rec.get("profile") == profile and rec.get("chat") == chat_id
+                      and rec.get("session") == session_id
+                      and rec.get("identity") == identity
+                      and self._byte_len_compatible(rec, r)]
+        if not candidates:
+            return None
+        if seq is not None:
+            for rec in candidates:                  # exact history occurrence
+                if seq in rec.get("seqs", []):
+                    return rec
+        if hint_known:
+            for rec in candidates:                  # same turn anchor
+                if rec.get("turn_seq") == turn_seq:
+                    return rec
+        if seq is not None:
+            # History view of a live-claimed file (record has no seq yet), or
+            # a second reference in the same turn (record seq after the hint
+            # user message), or hint unknown and same path+size: same file.
+            # A rebuild after a known user message fails all three.
+            for rec in reversed(candidates):
+                seqs = rec.get("seqs", [])
+                if not seqs and (rec.get("turn_seq") is None
+                                 or rec["turn_seq"] < seq):
+                    return rec
+                if seqs and (not hint_known or max(seqs) > turn_seq):
+                    return rec
+            return None
+        if hint_known:
+            # Live view of a file the sweep already claimed by seq: its seq
+            # sits after this turn's user message.
+            for rec in reversed(candidates):
+                if rec.get("turn_seq") is None and rec.get("seqs") \
+                        and max(rec["seqs"]) > turn_seq:
+                    return rec
+        return None
+
+    def _bind_media_record(self, record, seq, r, turn_seq=None):
+        changed = False
+        if seq is not None and seq not in record.setdefault("seqs", []):
+            record["seqs"].append(seq)
+            record["seqs"] = record["seqs"][-20:]
+            changed = True
+        if turn_seq is not None and (seq is None or turn_seq < seq) \
+                and record.get("turn_seq") is None:
+            record["turn_seq"] = turn_seq
+            changed = True
+        if record.get("byte_len") is None and r.get("byte_len") is not None:
+            record["byte_len"] = r["byte_len"]
+            changed = True
+        if changed:
+            self.save_state()
+        return record
+
     def media_key(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
-        # By path *within a turn*, not by seq: a live delta.presentation carries
-        # its stream's own counter while the history copy carries the chat seq,
-        # so both views of one file must dedupe together. The turn is part of
-        # the key because Muse reuses file names: rebuilding
-        # your_files/foo.zip in a later turn is a new file and must go out.
-        # (seq, path) alone would send every file twice, once per view.
-        turn = "t" + str(turn_seq if turn_seq is not None else 0)
-        return (f"{profile or self.profile}|{chat_id}|{session_id or MAIN}|{turn}|"
-                f"{r.get('path')}")
+        """Stable key of the claim record for this occurrence (resolving and
+        binding aliases), or the key a fresh claim would use."""
+        with self.lock:
+            record = self._resolve_media_record(chat_id, session_id, seq, r,
+                                                profile, turn_seq)
+            if record is not None:
+                return self._bind_media_record(record, seq, r, turn_seq)["key"]
+            anchor = f"s{seq}" if seq is not None else f"t{turn_seq or 0}"
+            return (f"v2|{profile or self.profile}|{chat_id}|{session_id or MAIN}|"
+                    f"{anchor}|{backend.resource_identity(r)}")
+
+    def media_claimed(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
+        """Whether any path already claimed this occurrence (pending or sent)."""
+        with self.lock:
+            return self._resolve_media_record(chat_id, session_id, seq, r,
+                                              profile, turn_seq) is not None
 
     def media_sent(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
-        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
         with self.lock:
-            return (key in self.state.get("sent_media", [])
-                    and key not in self._pending_media)
+            record = self._resolve_media_record(chat_id, session_id, seq, r,
+                                                profile, turn_seq)
+            if record is None:
+                return False
+            self._bind_media_record(record, seq, r, turn_seq)
+            return record["key"] not in self._pending_media
 
     def claim_media_failure_notice(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
         key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
@@ -1466,37 +1609,85 @@ class Bot:
                 self.save_state()
 
     def claim_media(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
-        """True once per (chat, session, turn, path): whoever claims it sends it."""
-        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
+        """True once per file occurrence: whoever claims it sends it.
+
+        The claim is persisted (record + sent_media + ledger chunk) before
+        any download/upload, so a crash or a later sweep with a different
+        history window cannot claim it again.
+        """
         with self.lock:
-            sent = self.state.setdefault("sent_media", [])
-            if key in sent:
+            record = self._resolve_media_record(chat_id, session_id, seq, r,
+                                                profile, turn_seq)
+            if record is not None:
+                self._bind_media_record(record, seq, r, turn_seq)
+                if seq is not None:
+                    self.mark_ledger_sent(
+                        session_id, seq, chat_id=chat_id, profile=profile,
+                        chunk=f"media:{record['identity']}", complete=False)
                 return False
+            key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
+            record = {"key": key, "profile": profile or self.profile,
+                      "chat": chat_id, "session": session_id or MAIN,
+                      "identity": backend.resource_identity(r),
+                      "seqs": [seq] if seq is not None else [],
+                      "turn_seq": turn_seq if (turn_seq is not None
+                                               and (seq is None or turn_seq < seq)) else None,
+                      "byte_len": r.get("byte_len"), "state": "pending",
+                      "claimed_at": self.clock()}
+            records = self.state.setdefault("media_claims", [])
+            records.append(record)
+            del records[:-500]
+            sent = self.state.setdefault("sent_media", [])
             sent.append(key)
-            self._pending_media.add(key)
             del sent[:-500]
+            self._pending_media.add(key)
             self.save_state()
+            if seq is not None:
+                self.mark_ledger_sent(session_id, seq, chat_id=chat_id,
+                                      profile=profile,
+                                      chunk=f"media:{record['identity']}",
+                                      complete=False)
         return True
 
     def release_media(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
-        """Undo a claim whose delivery failed, so another path can retry it.
-
-        A claim is a reservation, not proof of delivery: keeping it after
-        a failed download/send suppressed the file forever (the monitor
-        and finish_turn both honour claims). Only the too-big path keeps
-        its claim: that file can never be sent, and its notice says so."""
-        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
+        """Undo a claim whose delivery definitely did not happen (download
+        failure, or Telegram explicitly rejected the upload with a 4xx), so
+        another path can retry it. Uncertain outcomes must NOT release:
+        Telegram may already have the file, and releasing is what made the
+        sweep resend it every 45 seconds."""
         with self.lock:
+            record = self._resolve_media_record(chat_id, session_id, seq, r,
+                                                profile, turn_seq)
+            if record is None:
+                return
+            self._pending_media.discard(record["key"])
+            self.state["media_claims"] = [
+                rec for rec in self.state.get("media_claims", [])
+                if rec.get("key") != record["key"]]
             sent = self.state.setdefault("sent_media", [])
-            self._pending_media.discard(key)
-            if key in sent:
-                sent.remove(key)
-                self.save_state()
+            if record["key"] in sent:
+                sent.remove(record["key"])
+            self.save_state()
 
-    def complete_media(self, chat_id, session_id, seq, r, profile=None, turn_seq=None):
-        key = self.media_key(chat_id, session_id, seq, r, profile, turn_seq)
+    def complete_media(self, chat_id, session_id, seq, r, profile=None, turn_seq=None,
+                       uncertain=False):
+        """Mark a claim delivered (or possibly delivered, when UNCERTAIN:
+        upload timed out / connection dropped after Telegram may have
+        received it). Either way it is never auto-resent."""
         with self.lock:
-            self._pending_media.discard(key)
+            record = self._resolve_media_record(chat_id, session_id, seq, r,
+                                                profile, turn_seq)
+            if record is None:
+                return
+            self._bind_media_record(record, seq, r, turn_seq)
+            self._pending_media.discard(record["key"])
+            record["state"] = "uncertain" if uncertain else "sent"
+            self.save_state()
+            if seq is not None:
+                self.mark_ledger_sent(session_id, seq, chat_id=chat_id,
+                                      profile=profile,
+                                      chunk=f"media:{record['identity']}",
+                                      complete=False)
 
     def prefetch(self, r, muse=None):
         """Start downloading R now (concurrently); returns a future of its bytes."""
@@ -1630,11 +1821,27 @@ class Bot:
                      dl, t2 - t0, time.monotonic() - t2)
         except Exception as e:  # noqa: BLE001
             log.warning("media send failed seq=%s %s: %s", seq, name, str(e)[:200])
-            self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
+            # Only an explicit Telegram 4xx rejection (except timeout /
+            # conflict) proves the file was NOT delivered; releasing then
+            # lets a later sweep retry. A timeout, dropped connection or
+            # 5xx may mean Telegram already has it -- releasing there made
+            # the sweep resend the same file every 45 seconds. Keep the
+            # claim, mark it uncertain, and tell the user once.
+            definite = (isinstance(e, TelegramError) and 400 <= e.code < 500
+                        and e.code not in (408, 409))
+            if definite:
+                self.release_media(chat_id, session_id, seq, r, profile, turn_seq)
+                notice = (f"📎 {esc(prefix)}无法将 <b>{esc(what)}</b> 发送到 Telegram"
+                          f"（{esc(str(e)[:150])}）。")
+            else:
+                self.complete_media(chat_id, session_id, seq, r, profile, turn_seq,
+                                    uncertain=True)
+                notice = (f"📎 {esc(prefix)}<b>{esc(what)}</b> 发送结果不确定"
+                          f"（{esc(str(e)[:150])}），可能已经送达，为避免重复发送"
+                          f"不会自动重试；如未收到可用 /files 手动下载。")
             if self._chat_is_allowed(chat_id) and self.claim_media_failure_notice(
                     chat_id, session_id, seq, r, profile, turn_seq):
-                self.send(chat_id, f"📎 {esc(prefix)}无法将 <b>{esc(what)}</b> 发送到 Telegram"
-                                   f"（{esc(str(e)[:150])}）。")
+                self.send(chat_id, notice)
         return True
 
     # -- media shown during a turn: sent the moment it appears ---------------------
@@ -1642,11 +1849,11 @@ class Bot:
         """A delta.presentation arrived (subscription thread): start the download
         now and queue the send on its chat's media worker, preserving file order."""
         for r in backend.event_resources(ev):
-            path = r["path"]
+            identity = backend.resource_identity(r)
             with turn.lock:
-                if path in turn.live_seen:
+                if identity in turn.live_seen:
                     continue
-                turn.live_seen.add(path)
+                turn.live_seen.add(identity)
             event_seq = _payload(ev).get("chat_event_seq")
             if not self.claim_media(turn.chat_id, turn.session_id, None, r, turn.profile,
                                     turn_seq=self.media_turn_of(turn.session_id, event_seq,
@@ -4076,13 +4283,25 @@ class Bot:
             return earlier[-1] if earlier else seq
 
         media = media_from_events(evs, boundary, top)
-        with self.lock:
-            claimed_media = set(self.state.get("sent_media", []))
-        media = [(seq, resource) for seq, resource in media if not all(
-            self.media_key(chat_id, session_id, seq, resource, turn_seq=turn_of(seq))
-            in claimed_media for chat_id in target_chats)]
         new = [e for e in new if not all(
             self.ledger_sent(session_id, e.get("seq"), chat_id=chat_id)
+            for chat_id in target_chats)]
+        # The ledger alone is not enough: a file claimed/sent by the live or
+        # turn-end path may have no complete ledger mark yet (async upload),
+        # and re-queueing it here is how duplicates happened. Skip anything
+        # already claimed for every target; a definite failure releases the
+        # claim, so a later sweep still retries those.
+        user_seqs_hint = sorted(e.get("seq") or 0 for e in evs
+                                if e.get("event_name") == "message.user")
+
+        def turn_hint(seq):
+            earlier = [u for u in user_seqs_hint if u < seq]
+            return earlier[-1] if earlier else seq   # == seq: hint unknown
+
+        media = [(seq, resource) for seq, resource in media if not all(
+            self.ledger_sent(session_id, seq, chat_id=chat_id)
+            or self.media_claimed(chat_id, session_id, seq, resource,
+                                  turn_seq=turn_hint(seq))
             for chat_id in target_chats)]
         if not new and not media:
             # Do not advance past a sequence that may become visible in history later.
@@ -4094,14 +4313,18 @@ class Bot:
         media_by_seq = collections.defaultdict(list)
         for seq, resource in media:
             media_by_seq[seq].append(resource)
-        # Media claims are scoped to a turn (the user seq that opened it), the
-        # same key the live/finish paths use; without it a same-named file
-        # rebuilt in a later turn would be suppressed here forever.
+        # turn_hint is only a boundary hint for claim resolution (is there a
+        # user message between this reference and an earlier claim?), never
+        # part of the claim key: window size changes the hint, and keying on
+        # it resent the same file. See _resolve_media_record.
+        turn_of = turn_hint
+
         def mark_media_delivered(chat_id, seq, resource, turn_seq, resources):
             if not self.media_sent(chat_id, session_id, seq, resource, turn_seq=turn_seq):
                 return
-            self.mark_ledger_sent(session_id, seq, chat_id=chat_id,
-                                  chunk=f"media:{resource.get('path')}", complete=False)
+            self.mark_ledger_sent(
+                session_id, seq, chat_id=chat_id,
+                chunk=f"media:{backend.resource_identity(resource)}", complete=False)
             if all(self.media_sent(chat_id, session_id, seq, item, turn_seq=turn_seq)
                    for item in resources):
                 self.mark_ledger_sent(session_id, seq, chat_id=chat_id, complete=True)
@@ -4298,8 +4521,11 @@ class Bot:
                           backend.cli_cmd("telegram setup"))
                 return offset, 60
             if e.code == 409:
-                log.error("another process is polling this bot (409 Conflict)")
-                return offset, 10
+                # Another instance owns this bot token. Continuing would
+                # double-send files from both sweeps; exit instead.
+                log.error("another process is polling this bot (409 Conflict); exiting")
+                self.stopping = True
+                return offset, 0
             log.warning("getUpdates: %s", e)
             return offset, -1
         except Exception as e:  # noqa: BLE001 - network: back off and retry
@@ -4316,7 +4542,34 @@ class Bot:
                 log.exception("update %s failed", u.get("update_id"))
         return offset, 0
 
+    def acquire_instance_lock(self):
+        """Hold an exclusive flock for the process lifetime.
+
+        Two instances polling one bot token each sweep history and send the
+        same files, overwriting each other's state. The second instance
+        must exit, not compete. Returns the lock fd (kept open)."""
+        path = os.path.join(self.home, LOCK_NAME)
+        os.makedirs(self.home, mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except ImportError:                      # Windows fallback
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            os.close(fd)
+            raise SystemExit(
+                "已有另一个 muse-cli telegram 实例在运行（单实例锁被占用），"
+                "本进程退出，避免两个实例重复发送文件。") from None
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        self._instance_lock = fd
+        return fd
+
     def run(self):
+        self.acquire_instance_lock()
         get_me = getattr(self.api, "get_me", None)
         me = get_me() if get_me else self.api.call("getMe")
         self.configure_private_topics(me)

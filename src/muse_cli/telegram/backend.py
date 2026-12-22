@@ -21,6 +21,7 @@ from ..cli import (  # noqa: F401 - interface used by tgbot
     load_config,
     out,
     raw_call,
+    resource_identity,
     run_wait,
     save_config,
     session_op,

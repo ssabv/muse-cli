@@ -1135,12 +1135,15 @@ def deliver(gw, cfg, text, thread=None, ack_timeout=30, mark=None, *, strict_bas
     user_seq, ack_deadline = None, time.monotonic() + ack_timeout
     while user_seq is None and time.monotonic() < ack_deadline:
         try:
-            h = gw.call_json("chat.history", body={"limit": 10, **scope})
+            h = gw.call_json("chat.history", body={"limit": 50, **scope})
             user_seq = user_ack(h.get("chat_events", []), baseline, text)
         except (GatewayError, TimeoutError):
             pass
         if user_seq is None:
-            time.sleep(min(POLL, ACK_POLL))
+            # A busy turn can take far longer than 30 s to surface the
+            # interjection in history; poll gently while waiting it out.
+            waited = ack_timeout - (ack_deadline - time.monotonic())
+            time.sleep(min(POLL, ACK_POLL) if waited < 30 else 2)
     return user_seq, stream_sid
 
 # With --download, how long the thread must stay quiet after the reply before

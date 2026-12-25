@@ -2329,6 +2329,10 @@ class Bot:
             cs = dict(self.chat_state(chat_id, thread_id))
             profile, cfg = self.profile, dict(self.muse.config())
             session_id, title = cs["session_id"], cs["title"]
+        # An interjection sent while Muse is busy may not appear in
+        # history until the running turn yields, which can take minutes.
+        # Waiting only 30 s for its ack falsely reports it undelivered.
+        interjection = self.active_turn(chat_id, thread_id) is not None
         turn = Turn(self, chat_id, session_id, title, thread_id)
         turn.profile, turn.cfg = profile, cfg
         turn.muse = self.turn_muse(profile, cfg)
@@ -2359,14 +2363,16 @@ class Bot:
                 threading.Thread(target=self._early_events, args=(turn, gw), daemon=True,
                                  name=f"tg-early-{chat_id}").start()
             try:
-                user_seq, _sid = backend.deliver(gw, cfg, text, turn.session_id, mark=turn.timing.mark)
+                user_seq, _sid = backend.deliver(gw, cfg, text, turn.session_id,
+                                             ack_timeout=TURN_TIMEOUT if interjection else 30,
+                                             mark=turn.timing.mark)
                 turn.timing.mark("delivered")
                 if bubble_t is not None:
                     bubble_t.join(timeout=30)
                 log.info("turn delivered chat=%s seq=%s", chat_id, user_seq)
                 if user_seq is None:
                     log.warning("turn chat=%s: no delivery ack", chat_id)
-                    self._turn_error(turn, "⚠️ Muse 在 30 秒内未确认收到消息。"
+                    self._turn_error(turn, "⚠️ Muse 未确认收到消息。"
                                      "请先用 /history 查看记录，再决定是否重发。")
                     return
                 turn.user_seq = user_seq
